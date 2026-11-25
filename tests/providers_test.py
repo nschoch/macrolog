@@ -263,6 +263,9 @@ qwen = vision.OpenAICompatProvider({
     "api_key": "test-key-x"}, "openrouter")
 check("non-DeepSeek models keep their default reasoning behavior",
       not qwen.reasoning_effort, repr(qwen.reasoning_effort))
+local_qwen = vision.OpenAICompatProvider({
+    "kind": "custom", "base_url": "http://10.20.10.100:8082/v1",
+    "model": "qwen3.8-flash-next", "api_key": "test-key-x"}, "custom")
 captured = {}
 _orig_post = vision._post
 
@@ -281,6 +284,13 @@ try:
     qwen.estimate_text("ping")
     check("Qwen request does not carry a reasoning flag",
           "reasoning_effort" not in captured, str(captured)[:120])
+    local_qwen.estimate_text("ping")
+    check("self-hosted Qwen switches thinking off via chat-template kwargs",
+          captured.get("chat_template_kwargs") == {"enable_thinking": False},
+          str(captured.get("chat_template_kwargs")))
+    deepseek.estimate_text("ping")
+    check("non-Qwen custom endpoints get no chat-template kwargs",
+          "chat_template_kwargs" not in captured, str(captured)[:120])
 finally:
     vision._post = _orig_post
 

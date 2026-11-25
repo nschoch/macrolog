@@ -213,6 +213,16 @@ def _structured(payload: dict, name: str) -> dict:
         # DashScope hybrid-reasoning switch; ignored (harmlessly) by models that
         # do not reason.
         payload["enable_thinking"] = False
+    elif name == "custom" and "qwen" in str(payload.get("model") or "").lower():
+        # A self-hosted Qwen3.8 behind llama.cpp / vLLM / MLX thinks by default
+        # as well, and against this 1500-token budget that returns empty
+        # content. Measured on a meal photo with llama-server --jinja serving
+        # Qwen3.8-Flash-Next: the default reply spent all 1500 tokens on
+        # reasoning (5918 chars, 20.0 s, finish_reason "length", no content)
+        # versus 269 tokens of valid JSON in 2.8 s with the switch below.
+        # Those servers read the chat-template form, not DashScope's top-level
+        # flag, so send that one.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     return payload
 
 
@@ -483,6 +493,7 @@ class OpenAICompatProvider:
                 raise
             payload.pop("response_format", None)
             payload.pop("enable_thinking", None)
+            payload.pop("chat_template_kwargs", None)
             payload.pop("reasoning_effort", None)
             return _post(url, payload, self._headers(), timeout=timeout)
 
