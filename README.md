@@ -137,7 +137,8 @@ provider and give each family member their own private log, set in `.env`:
 OIDC_ISSUER=https://auth.yourdomain.com      # provider root; discovery is auto
 OIDC_CLIENT_ID=<from Pocket ID client>
 OIDC_CLIENT_SECRET=<from Pocket ID client>  # optional for PKCE public clients
-# pip install cryptography   # required for RS256 id_token verification
+# pip install -r requirements.txt   # optional extras: Pillow, cryptography
+# (cryptography is required for RS256 id_token verification)
 ```
 
 Then create an OIDC client in Pocket ID (**Administration → OIDC Clients**) with

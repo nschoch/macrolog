@@ -127,8 +127,10 @@ def _singular(word: str) -> str:
         return _IRREGULAR[word]
     if len(word) > 4 and word.endswith("ies"):
         return word[:-3] + "y"
-    if len(word) > 3 and word.endswith(("ches", "shes", "sses", "xes", "zes")):
-        return word[:-2]
+    # "molasses" is a mass noun that would lose its tail to "sses"->"ss";
+    # "brussels" is a proper-noun modifier (brussels sprouts), not a plural.
+    if word in ("molasses", "brussels"):
+        return word
     if len(word) > 3 and word.endswith("oes"):
         return word[:-2]
     if len(word) > 2 and word.endswith("s") and not word.endswith(
@@ -141,6 +143,18 @@ def _singular(word: str) -> str:
 # out of the grouping key so nonfat / whole-milk / unspecified variants are one
 # suggestion. The specific level survives in the detail line either way.
 _KEY_DROP = {"full", "fat", "fullfat"}
+
+# Two-word foods whose wording is not the sum of its parts, rewritten to the
+# real head noun at token time. Only pairs that are the FOOD in every wording
+# belong here (see "whole milk" above: a fat level in front of yogurt is not
+# a food, so it must not be in this map).
+_PHRASE_HEAD = {
+    "bell pepper": "pepper",
+    "bell peppers": "pepper",
+    "sweet pepper": "pepper",
+    "light beer": "beer",     # "light" alone is a marketing word; the pair IS beer
+}
+
 
 # Berry varieties fold to a single head noun so a mixed bowl is one suggestion.
 _SYNONYM = {
@@ -199,18 +213,28 @@ def _specifics(name: str) -> str:
 
 
 def _tokens(cleaned: str) -> list[str]:
-    out: list[str] = []
+    toks: list[str] = []
     for raw in cleaned.split():
         word = raw.strip("'")
         if not word or word.isdigit():
             continue
         word = _singular(word)
-        if word in _DROP:
-            continue
         word = _SYNONYM.get(word, word)
-        if word in _DROP:
+        toks.append(word)
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        pair = " ".join(toks[i:i + 2])
+        if pair in _PHRASE_HEAD:
+            head = _PHRASE_HEAD[pair]
+            if head not in out:
+                out.append(head)
+            i += 2
             continue
-        out.append(word)
+        word = toks[i]
+        if word not in _DROP and word not in out:
+            out.append(word)
+        i += 1
     return out
 
 

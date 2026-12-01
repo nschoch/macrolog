@@ -120,6 +120,46 @@ check("identity-only product keeps its brand",
 check("empty input has a safe fallback",
       foods.canonicalize("")[0] == "Food" and foods.food_key("") == "food")
 
+# ------------------------------------------- compound / irregular food words
+# These used to fold wrong: "molasses" lost a tail, "bell pepper" labelled
+# "Bell" (pepper is a drop word), "brussels sprouts" lost its "s", and a
+# marketing modifier ("light") could swallow the food ("light beer").
+check("molasses keeps its full word",
+      foods.canonicalize("Molasses")[0] == "Molasses"
+      and foods.food_key("Molasses") == "molasses",
+      foods.canonicalize("Molasses")[0])
+check("blackstrap molasses folds to one food",
+      foods.food_key("Molasses, blackstrap") == "blackstrap molasses",
+      foods.food_key("Molasses, blackstrap"))
+check("bell pepper is a pepper, bell survives as detail",
+      foods.canonicalize("Bell pepper")[0] == "Pepper"
+      and foods.canonicalize("Bell pepper")[1] == "Bell"
+      and foods.food_key("Bell pepper") == "pepper",
+      str(foods.canonicalize("Bell pepper")))
+check("bell peppers, green folds to one pepper food",
+      foods.food_key("Bell peppers, green") == "green pepper",
+      foods.food_key("Bell peppers, green"))
+check("light beer is beer",
+      foods.canonicalize("Light beer")[0] == "Beer"
+      and foods.food_key("Light beer") == "beer"
+      and foods.food_key("Beer, light") == "beer",
+      str(foods.canonicalize("Light beer")))
+check("brussels sprouts keeps its proper-noun s",
+      foods.canonicalize("Brussels sprouts")[0] == "Brussels sprout"
+      and foods.food_key("Brussels sprouts") == "brussels sprout",
+      str(foods.canonicalize("Brussels sprouts")))
+# Accepted limitation, pinned deliberately: "whole milk" as a STANDALONE food
+# is a rare wording (the calibrate loop sees "Milk" mostly) and folds to key
+# "food"; the phrase is also a fat level in front of other foods, where it
+# behaves correctly ("...whole milk greek yogurt" -> yogurt). Do not "fix" by
+# folding the pair to milk -- that mislabels whole-milk yogurt.
+check("whole milk alone keys as food (accepted coarse bucket)",
+      foods.canonicalize("Whole milk")[0] == "Whole milk"
+      and foods.food_key("Whole milk") == "food"
+      and foods.food_key("Chobani whole milk greek yogurt") == "greek yogurt",
+      f"{foods.canonicalize('Whole milk')} "
+      f"{foods.food_key('Whole milk')}")
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("failed:", ", ".join(FAIL))
