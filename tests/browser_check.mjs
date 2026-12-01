@@ -639,6 +639,54 @@ try {
         pinned.anotherVisibleAtEnd === true && pinned.anotherSettledAboveBar === true
         && pinned.anotherSettledAtEnd === true, JSON.stringify(pinned));
 
+  // ---- Calorie/macro sanity hint ----------------------------------------
+  // The app treats fiber as a subset of carbs, so the macros on screen imply a
+  // calorie floor of 4*carbs + 4*protein + 9*fat. A psyllium husk estimate was
+  // logged as 10 kcal with 8.6g carbs and 8.6g fiber while the bag says 35 per
+  // 10g serving -- the estimate set fiber equal to total carbohydrate and then
+  // priced the rest at roughly nothing. The hint surfaces that instead of
+  // silently storing it, and must stay quiet for ordinary foods, because a nag
+  // on every meal is a nag the user learns to ignore.
+  const kcalCheck = await evalJson(`(async () => {
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+    const probe = (kc, p_, c, f, fib) => {
+      closeSheets();
+      openReview({ estimate: { description: 'x', calories: kc, protein: p_, carbs: c,
+                               fat: f, fiber: fib,
+                               items: [{ name: 'x', grams: 100, calories: kc, protein: p_,
+                                         carbs: c, fat: f, fiber: fib }] } });
+      const el = document.getElementById('r-kcal-check');
+      return { warn: !el.hidden, text: el.hidden ? '' : el.textContent };
+    };
+    const out = {};
+    out.psyllium = probe(10, 0, 8.6, 0, 8.6);          // the reported case
+    out.psyllium20 = probe(20, 0, 17.2, 0, 17.2);      // two servings
+    out.oats = probe(150, 5, 27, 3, 4);                // normal food
+    out.fatHeavy = probe(620, 45, 70, 18, 9);          // mixed meal
+    out.zeroCal = probe(0, 0, 0, 0, 0);                // creatine / supplements
+    out.sunfiber = probe(0, 0, 5, 0, 5);               // genuinely 0 kcal/g fiber
+    out.rounding = probe(150, 5, 27, 3, 4);            // a few % under the floor
+    out.beans = probe(240, 15, 45, 1, 15);             // high-fiber but honest
+    out.bigmistake = probe(100, 15, 60, 8, 7);         // model badly low
+    await wait(60);
+    closeSheets();
+    return out;
+  })()`);
+  check('calorie/macro hint fires on the reported psyllium case',
+        kcalCheck.psyllium.warn === true && /34 kcal/.test(kcalCheck.psyllium.text),
+        JSON.stringify(kcalCheck.psyllium));
+  check('hint also fires when the portion is doubled',
+        kcalCheck.psyllium20.warn === true, JSON.stringify(kcalCheck.psyllium20));
+  check('hint stays quiet on ordinary foods',
+        kcalCheck.oats.warn === false && kcalCheck.fatHeavy.warn === false
+        && kcalCheck.beans.warn === false && kcalCheck.rounding.warn === false,
+        JSON.stringify(kcalCheck));
+  check('hint stays quiet on genuinely zero-calorie items (supplements, sunfiber)',
+        kcalCheck.zeroCal.warn === false && kcalCheck.sunfiber.warn === false,
+        JSON.stringify(kcalCheck));
+  check('hint catches a badly low estimate in general',
+        kcalCheck.bigmistake.warn === true, JSON.stringify(kcalCheck.bigmistake));
+
   // ---- Time grouping: two nearby logs share one cluster -------------------
   await evalJson(`(async () => {
     const post = (desc, mins) => { const d = new Date(Date.now() - mins*60000);

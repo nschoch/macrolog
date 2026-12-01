@@ -752,6 +752,39 @@ function refreshTotals() {
     $('r-car').value = Math.round(t.carbs); $('r-fat').value = Math.round(t.fat);
     if ($('r-fib')) $('r-fib').value = +(t.fiber || 0).toFixed(1);
   }
+  // Calorie/macro sanity check (derived, changes nothing). This app treats
+  // fiber as a subset of carbs (see the "Fiber of carbs" field and the clamp
+  // that keeps fiber <= carbs), so the macros on screen imply a calorie floor
+  // of 4*carbs + 4*protein + 9*fat, carbs counted GROSS. That convention is not
+  // an assumption: the psyllium label states 35 kcal on 8g carb and 0 fat/protein,
+  // i.e. exactly 4 kcal per gram of TOTAL carbohydrate with the 7g of fiber inside
+  // it, which is the same rule that makes oats come out right (150 logged against
+  // 155 implied).
+  //
+  // Real case: psyllium husks logged as 10 kcal with 8.6g carbs and 8.6g fiber.
+  // The label says 35 per 10g serving. 10 matches neither gross (34) nor
+  // net-of-fiber (0) -- the estimate set fiber equal to total carbohydrate and
+  // then priced the remainder at roughly nothing.
+  //
+  // Thresholds were tuned against the existing 530 logged items rather than
+  // picked: floor>=30, under 60% of the floor, at least 20 kcal short flags
+  // exactly the 19 psyllium rows and no other food in the log. The floor keeps
+  // genuinely zero-calorie fiber quiet -- sunfiber is legitimately 0 kcal per
+  // gram and must never nag; at floor 25 it started to. The absolute deficit
+  // keeps small roundings quiet. Phrased as a question because only the user
+  // has the bag.
+  const kcalFloor = 4 * t.carbs + 4 * t.protein + 9 * t.fat;
+  const check = $('r-kcal-check');
+  if (check) {
+    const worthFlagging = hasComps && kcalFloor >= 30
+      && t.calories < kcalFloor * 0.6 && kcalFloor - t.calories >= 20;
+    check.hidden = !worthFlagging;
+    if (worthFlagging) {
+      check.textContent = 'These macros imply at least ~' + Math.round(kcalFloor)
+        + ' kcal, but ' + fmt(t.calories) + ' is entered'
+        + ' \u2014 check the fiber/carb split or the portion against the label.';
+    }
+  }
   $('r-nocomp-hint').hidden = hasComps;
   $('r-totals-wrap').style.display = hasComps ? 'block' : 'none';
 

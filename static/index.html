@@ -378,6 +378,10 @@
     <p class="hint">Fix anything wrong — your corrections teach the estimator. Editing later also trains it.</p>
     <p class="scope-banner" id="r-scope" hidden></p>
     <p class="pill warn" id="r-warn" hidden></p>
+    <!-- Derived, not a provider warning: flags a component whose stated
+         calories cannot be reconciled with its own macros. Separate id
+         because r-warn is overwritten by the provider warning. -->
+    <p class="pill warn" id="r-kcal-check" hidden></p>
     <img id="review-img" alt="your meal" class="review-img">
     <div class="photo-actions"><button class="ghost tiny" id="btn-recrop"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-camera"></use></svg>Choose different photo</button></div>
     <label class="fld">Food description<input id="r-desc" type="text" placeholder="short name for this food"></label>
