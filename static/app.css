@@ -145,6 +145,8 @@ input, select, button { font: inherit; color: inherit; }
 .health-steps code { word-break: break-all; }
 .hint.warn { color: #fcd34d; }
 .health-guide-btn { width: 100%; margin-top: 10px; }
+/* Version / publish stamp: the very last line of the Settings page. */
+.build-line { text-align: center; margin: 14px 0 6px; opacity: .75; }
 
 /* ------------------------------------------------ item auto/manual macros */
 .ir-mode { border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
