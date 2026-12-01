@@ -35,15 +35,22 @@ san+="DNS:localhost, IP:127.0.0.1"
 echo "==> generating key + self-signed cert"
 echo "SANs: $san"
 
+# The cert is deliberately an END-ENTITY leaf (CA:FALSE): when you install it
+# in the iPhone's Trusted Store it can serve TLS for its own SANs and cannot
+# sign any other certificate. The previous CA:TRUE + keyCertSign made the
+# phone trust an unconstrained root - any cert signed by that key (which is
+# stored unencrypted on the server) would then be trusted everywhere.
+# If you need multiple hostnames under one trust, issue per-address certs or
+# use Caddy's internal CA / ACME instead (see IPHONE_TRUST.md).
 openssl req -x509 -newkey rsa:2048 -nodes \
   -keyout "$OUT_DIR/macrolog.key" \
   -out    "$OUT_DIR/macrolog.crt" \
   -days "$DAYS" \
   -subj "/CN=${HOSTNAMES[0]}" \
   -addext "subjectAltName=${san}" \
-  -addext "basicConstraints=critical,CA:TRUE" \
-  -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" \
-  -addext "extendedKeyUsage=serverAuth"
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+  -addext "extendedKeyUsage=critical,serverAuth"
 
 chmod 600 "$OUT_DIR/macrolog.key"
 chmod 644 "$OUT_DIR/macrolog.crt"

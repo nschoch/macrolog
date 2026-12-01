@@ -35,16 +35,21 @@ id -u "$SERVICE_USER" >/dev/null 2>&1 || \
 
 log "Syncing app from $SRC_DIR -> $APP_DIR"
 mkdir -p "$APP_DIR/data/photos"
-# rsync if present, otherwise tar-copy; exclude local dev junk and secrets.
+# rsync if present, otherwise tar-copy. Excludes: local dev junk and secrets
+# (source side) AND server-only state -- the venv, TLS certs, and data must
+# survive `--delete`, which previously wiped a provisioned .venv/tls on every
+# re-provision.
+EXCLUDES=(--exclude '.git' --exclude 'data' --exclude '.env'
+          --exclude '__pycache__' --exclude '*.pyc' --exclude '.venv'
+          --exclude 'tls' --exclude '*.sqlite' --exclude '*.sqlite-wal'
+          --exclude '*.sqlite-shm' --exclude '*.sqlite.*')
 if command -v rsync >/dev/null 2>&1; then
-  rsync -a --delete \
-    --exclude '.git' --exclude 'data' --exclude '.env' \
-    --exclude '__pycache__' --exclude '*.pyc' \
-    "$SRC_DIR/" "$APP_DIR/"
+  rsync -a --delete "${EXCLUDES[@]}" "$SRC_DIR/" "$APP_DIR/"
 else
-  ( cd "$SRC_DIR" && tar --exclude='./.git' --exclude='./data' \
-      --exclude='./.env' --exclude='__pycache__' --exclude='*.pyc' -cf - . ) \
-    | ( cd "$APP_DIR" && tar -xf - )
+  TAR_EX=(--exclude='./.git' --exclude='./data' --exclude='./.env'
+          --exclude='__pycache__' --exclude='*.pyc' --exclude='./.venv'
+          --exclude='./tls' --exclude='./.env.bak')
+  ( cd "$SRC_DIR" && tar "${TAR_EX[@]}" -cf - . ) | ( cd "$APP_DIR" && tar -xf - )
 fi
 
 log "Optional: installing Pillow for photo downscaling"
@@ -63,8 +68,36 @@ if [[ -n "${OIDC_ISSUER:-}" ]] || grep -q '^OIDC_ISSUER=..*' "$APP_DIR/.env" 2>/
     || warn "cryptography install failed; OIDC login will refuse tokens until fixed"
 fi
 
-chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
-chmod 700 "$APP_DIR/data"
+# Ownership. Default = the permissive mode that existing hosts run under.
+# MACROLOG_STRICT=1 opts into the hardened layout: code owned by root (the
+# service user cannot rewrite its own code or .env), .env group-readable 0640,
+# plus a systemd drop-in that switches ProtectSystem to strict. Flip it once
+# you have verified the app still writes only under data/ (journalctl -u
+# macrolog shows EROFS/EPERM on any missed path).
+if [[ "${MACROLOG_STRICT:-0}" == "1" ]]; then
+  log "STRICT mode: root-owned code, sandbox drop-in"
+  chown -R root:root "$APP_DIR"
+  chown "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/data"
+  chown root:"$SERVICE_USER" "$APP_DIR/.env" 2>/dev/null || true
+  chmod 640 "$APP_DIR/.env" 2>/dev/null || true
+  chmod 700 "$APP_DIR/data"
+  mkdir -p /etc/systemd/system/macrolog.service.d
+  cat > /etc/systemd/system/macrolog.service.d/strict.conf <<'DROPIN'
+# Created by provision.sh with MACROLOG_STRICT=1. Delete this file and
+# `systemctl daemon-reload` to return to the default (permissive) mode.
+[Service]
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+MemoryDenyWriteExecute=true
+DROPIN
+else
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
+  chmod 700 "$APP_DIR/data"
+fi
 
 # Use the venv interpreter if it exists, else system python3.
 PYBIN="$APP_DIR/.venv/bin/python3"
@@ -87,7 +120,12 @@ fi
 
 log "Enabling + starting macrolog"
 systemctl daemon-reload
-systemctl enable --now macrolog
+if systemctl is-active --quiet macrolog; then
+  # Re-provision: the code changed underneath a running service.
+  systemctl restart macrolog
+else
+  systemctl enable --now macrolog
+fi
 sleep 1
 systemctl --no-pager --lines=0 status macrolog || true
 
@@ -112,5 +150,7 @@ cat <<EOF
       systemctl restart macrolog
 
   Logs:          journalctl -u macrolog -f
-  Backup:        copy $APP_DIR/data  (one sqlite file + photos/)
+  Backup:        sqlite3 $APP_DIR/data/macrolog.sqlite ".backup '$APP_DIR/backup.sqlite'"
+                 then copy photos/ and backup.sqlite (see README "Backups & privacy").
+                 Backups contain API keys in plaintext - keep them encrypted.
 EOF

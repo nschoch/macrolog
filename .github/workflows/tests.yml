@@ -46,10 +46,10 @@ jobs:
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
           for i in $(seq 1 150); do
             kill -0 "$SERVER_PID" 2>/dev/null || { cat /tmp/macrolog-server.log; exit 1; }
-            if curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null; then break; fi
+            if curl -sf "http://127.0.0.1:$PORT/api/state" >/dev/null; then break; fi
             sleep 0.2
           done
-          curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null || { cat /tmp/macrolog-server.log; exit 1; }
+          curl -sf "http://127.0.0.1:$PORT/api/state" >/dev/null || { cat /tmp/macrolog-server.log; exit 1; }
           python tests/api_test.py "http://127.0.0.1:$PORT" || { cat /tmp/macrolog-server.log; exit 1; }
       - name: Auth flow suite
         run: |
