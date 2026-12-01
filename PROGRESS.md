@@ -736,3 +736,94 @@ lesson; the sloppy pkill pattern is the mistake to avoid.
 **Still open, unchanged:** the 19 psyllium rows are unmigrated and their chip still
 replays 10 kcal until that food is re-reviewed and saved once; wide-viewport sheet
 clipping; and no deploy is tagged.
+
+## Calibration was training on the user's edits; psyllium rows migrated; Date/Time were never styled (2026-12-01): deployed as 1.0.6
+
+All three items from the "what's next?" review, done in one pass. Deployed as
+`5a63e45` / **1.0.6**, CI 46765028184 success.
+
+**1. The calibrator was learning from the wrong thing, and it was live.**
+`record_correction` fell back to the saved-as-logged value when no raw estimate
+existed, tagged it `saved_estimate`, and *trained on it* -- contradicting its own
+docstring, which exists to stop the `100->150->225` multiplier-inflation loop.
+Measuring a later edit against the user's earlier value is exactly that loop, and
+it fed itself: a calibrated estimate gets saved and becomes the next baseline.
+
+Measured on production: **187/187 estimate rows were `saved_estimate` (100%)**, 30
+of 53 calorie corrections >25% off, and the resulting multipliers were actively
+scaling estimates -- `other 1.197`, `produce 0.921`, `starch 1.049`,
+`protein_plain 1.059`. Shrinkage `n/(n+5)` was extending ~55% trust to that.
+
+Now: nothing recorded without a real prediction; `calibration_multipliers` and
+`accuracy_summary` filter to `pred_source='model'`. Multipliers on real data after:
+`{}`. `accuracy_summary` mattered as much as the multiplier -- it drives the **UI
+trust badge**, which was showing ~35% "estimator error" that actually described how
+the user types. The badge already has a proper `n=0` empty state, so it now says
+"no corrections yet" instead of a confident wrong number. Rows excluded, not
+deleted: reversible.
+
+Two probe outcomes that are **correct behaviour, do not re-investigate**: `stub`
+provider records nothing (offline placeholders aren't model error, excluded
+explicitly), and a provider name not *configured* on that server records nothing.
+So the fix can only be verified at unit level with a real provider name -- which is
+what does verify it.
+
+**2. Psyllium migration applied** (`tools/fix_psyllium_calories.py`, dry-run by
+default): 18 rows, 217 -> 745 kcal (+528), `meal.total == SUM(items)` verified with
+0 violations, `integrity_check` ok, all row counts unchanged, pre-migration sqlite
+`backup()` taken first. **The chip is the point** -- `GET_quick_foods` reads the
+latest stored row, so this is what stops one-tap re-log inserting 10 kcal; it now
+reports **35**.
+
+Widening the deficit bound to catch two small `6 g` rows made the signature match
+**30 Sunfiber rows (7g carbs, 7g fibre, 0 kcal -- all legitimately zero-calorie)**,
+inventing 28 kcal for each. Caught by dry-run before apply, so the narrow bound
+stays and those two rows remain ~12 kcal low. A small portion of genuinely
+zero-calorie fibre is **not** distinguishable from mispriced fibre by proportion
+alone -- which is why the name filter and the mandatory dry run are both
+load-bearing, not belt-and-braces.
+
+**3. Date/Time were never styled -- and the filed diagnosis was wrong.** The shared
+input rule lists `number/text/password/select`; `date`/`time` are absent, so the
+review sheet rendered bare native controls: **114x23 at 12px** next to a 44px/15px
+description field, inside a 279px cell with 165px empty. **Identical at 1440px and
+390px** -- never a wide-screen problem. Now 279x46/15px at both.
+
+Two fake bugs I had to disprove first, both **harness artifacts**: a CDP probe
+reported "37 clipped controls, 395px scrollbar gutter" -- 395px is not a real gutter
+and contradicted the sheet's own geometry; it was stale layout from
+`Emulation.setDeviceMetricsOverride`. Re-measured at real OS window sizes (1440/900/
+390) the sheet reports `overflowX: 0`, zero clipped. Then `elementFromPoint` seemed
+to show content painting over the sticky Save button, suggesting a transparent
+background -- the probe was landing in the deliberate 14px fade zone; probing
++2..+42px showed it topmost across all 44px. **This is now the third time
+`Emulation.setDeviceMetricsOverride` produced a fake layout bug in this app.** Use
+`--window-size` for layout assertions. The real defect was in the stylesheet the
+whole time.
+
+Tests: suite 185 -> **188** (+3 date/time, all relative -- height vs the description
+field, font size, width vs its own grid cell -- so they hold at any viewport and
+specifically fail the fixed native width; non-vacuity reproduces `h=23/12px/w=114`),
+adaptive 53 -> **57** (no-prediction and zero-prediction record nothing; legacy rows
+don't move multipliers). **Two pre-existing api calibration tests had to start
+sending `raw`**: they were passing *only via the fallback*, i.e. asserting the
+poisoned behaviour while appearing to test the real path -- a test that green-lights
+a bug is worse than no test.
+
+**Production data is not in git.** The migration mutated the live DB *before* the
+code deploy, so this deploy's ordering mattered: code from `HEAD`, data migrated
+separately, backups at both steps. Newest row is a real user entry ("One green
+kiwi", 22:50 UTC) -- `meals 418->419` was the user logging food, not corruption.
+Confirmed: `integrity_check` ok, `.env` still `3beeed6d…`, 0 tracebacks.
+
+Verified against shipped bytes: browser **188/0** no JS errors, api **234**,
+adaptive **57**, estimate_repair **55**, add-food flow 12/12. One false alarm worth
+keeping: fetching production code into `/tmp` for testing gave 2 `/version`
+failures -- `BUILD.json` exists only on the server and my `tar` omitted it. The
+suite was right; my extraction was wrong. Re-extracted with `BUILD.json` -> 234/0.
+
+**Still open:** two `6 g` psyllium rows ~12 kcal low (needs a per-row judgement, not
+a rule that endangers sunfiber); calibration is now *quiet* rather than wrong and
+needs new model-sourced corrections to rebuild real multipliers; and the recurring
+pkill pattern that keeps killing the test server mid-run (the suite's
+"not an empty throwaway server" guard has now caught it three times -- keep it).
