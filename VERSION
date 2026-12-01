@@ -1,0 +1,11 @@
+# Version stamp for the MacroLog web UI.
+#
+# In a git checkout this file is a template: the running server overlays the
+# live `git describe` and HEAD commit date at startup (free, always current).
+#
+# For deployments use deploy/release.sh: it runs `git archive` (export-subst
+# fills the version below from the tag) and writes dist/BUILD.json next to the
+# artifact carrying the release date + commit, which the script copies into
+# the deployment as BUILD.json. The server prefers BUILD.json when present.
+# A plain rsync of a dirty tree can therefore never forge a publish date.
+version: $Format:%(describe:tags=true)$

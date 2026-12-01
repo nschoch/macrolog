@@ -171,6 +171,26 @@ sudo bash deploy/provision.sh
 It creates a `macrolog` service user, copies the app to `/opt/macrolog`, writes a
 hardened systemd unit, and starts it bound to **`127.0.0.1:8765`** over plain HTTP.
 
+### Releasing a tagged version (recommended for updates)
+
+`provision.sh` copies whatever is on your disk. `release.sh` instead publishes a
+**tag** with a truthful stamp, so Settings → *Version* shows the real version and
+publish date:
+
+```bash
+git tag v1.1.0 && bash deploy/release.sh v1.1.0
+# artifact only:            bash deploy/release.sh v1.1.0 --no-deploy
+# override target:          MACROLOG_HOST_SSH=root@host MACROLOG_APP_DIR=/opt/macrolog \
+#                           bash deploy/release.sh v1.1.0
+```
+
+It builds `dist/macrolog-<tag>.tar.gz` with `git archive` (the `VERSION` file's
+git tag is stamped in), uploads it, swaps it into `/opt/macrolog`, copies a
+`BUILD.json` build manifest (version + UTC publish time + commit) into the
+deployment, and restarts `macrolog`. `data/`, `.env`, `.venv`, and `tls/` are
+never touched; if the service fails to start, the previous directory is kept
+for rollback.
+
 ### Putting it behind Caddy (recommended — needed for iPhone camera)
 
 iOS only allows camera access on HTTPS, so front the app with your existing
@@ -246,7 +266,8 @@ app/
   jev.py             optional Jev plausibility cross-check (off unless JEV_API_KEY)
 static/              mobile-first PWA (vanilla JS, no build step)
 tests/               unit, API, auth, and headless-browser suites (see CI)
-deploy/              provision.sh, systemd unit, Caddy snippet, cert helper
+deploy/              provision.sh, release.sh, systemd unit, Caddy snippet, cert helper
+VERSION              release stamp (tag) shown in Settings; BUILD.json adds the date
 Dockerfile           container image (code only; see .dockerignore)
 data/                runtime: sqlite + photos (gitignored — this is your backup)
 ```

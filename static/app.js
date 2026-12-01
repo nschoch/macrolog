@@ -1883,11 +1883,31 @@ function renderSettings() {
 
   const buildLine = $('app-build-line');
   if (buildLine) {
+    // Prefer the real version stamp from the server (tag + publish date).
+    // Fall back to the asset token (app.js mtime) for shells served before
+    // the server knew about /api/state.build.
+    const b = (state && state.build) || {};
     const token = document.querySelector('meta[name="app-build"]')?.content || '';
     const ms = Number(token) * 1000;
-    buildLine.textContent = token && !token.startsWith('__') && isFinite(ms)
-      ? `Build ${new Date(ms).toLocaleString()}` : '';
-    buildLine.hidden = !buildLine.textContent;
+    let text = '';
+    if (b.version) {
+      text = `Version ${b.version}`;
+      if (b.released) {
+        // Release stamps are ISO instants; show a local calendar day.
+        const d = new Date(b.released);
+        const day = isFinite(d.getTime())
+          ? d.toLocaleDateString(undefined, { dateStyle: 'medium' })
+          : b.released;
+        text += ` · published ${day}`;
+      }
+      if (b.source === 'git' || b.source === 'unknown') {
+        text += ' · development build';
+      }
+    } else if (token && !token.startsWith('__') && isFinite(ms)) {
+      text = `Build ${new Date(ms).toLocaleString()}`;
+    }
+    buildLine.textContent = text;
+    buildLine.hidden = !text;
   }
 
   renderProviders();

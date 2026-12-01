@@ -197,6 +197,22 @@ if cal:
               <= 0.5, f"saved={got.get('calories')} items={got.get('items')}")
         req(f"/api/meals/{sid}", "DELETE")
 
+# 4z. Build stamp: Settings shows a version + publish date. The payload must
+# always carry a non-empty version (git tag / "dev"), an ISO-ish released
+# date, and a source that is never the un-substituted template.
+st, bs = req("/api/state")
+b = bs.get("build") or {}
+check("state carries a build stamp", isinstance(b, dict) and bool(b.get("version")),
+      str(b)[:120])
+check("build version has no template placeholders",
+      "$Format:" not in str(b.get("version", "")), str(b.get("version")))
+check("build released looks like a date",
+      isinstance(b.get("released"), str) and len(b.get("released", "")) >= 10,
+      str(b.get("released")))
+check("build source is a known mode",
+      b.get("source") in ("release", "file", "git", "mtime", "unknown"),
+      str(b.get("source")))
+
 # 5a. Jev plausibility cross-check is per-user opt-in (off by default):
 # setting the flag round-trips, a non-bool is refused, and the state payload
 # tells the UI whether the capability exists at all (operator key).

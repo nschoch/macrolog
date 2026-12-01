@@ -31,3 +31,8 @@ node_modules/
 
 # Test artifacts
 settings-auto-button.png
+
+# Release artifacts (deploy/release.sh output)
+dist/
+# Deployment-only stamp (written by release.sh on the server)
+BUILD.json

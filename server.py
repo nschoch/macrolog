@@ -87,6 +87,108 @@ STATIC_DIR = os.path.join(ROOT, "static")
 PHOTO_DIR = os.path.join(DATA_DIR, "photos")
 DB_PATH = os.path.join(DATA_DIR, "macrolog.sqlite")
 
+# ---- build stamp -----------------------------------------------------------
+# What the Settings screen shows as "Version vX (published YYYY-MM-DD)".
+# Resolution order:
+#   1. VERSION next to server.py. In a deployment made by deploy/release.sh
+#      (git archive + export-subst) this holds the REAL tag and commit date.
+#   2. In a git checkout, overlay `git describe` + the HEAD commit date so a
+#      dev server shows live truth instead of the template placeholders.
+#   3. Neither works (source copy without git) -> "unreleased"; the date is
+#      then the file's mtime, never a fabricated value.
+def _read_build_json() -> dict:
+    """BUILD.json next to server.py, written by deploy/release.sh. Holds the
+    release date + full commit — data git archive cannot stamp by itself."""
+    out = {"version": "", "released": "", "commit": "", "source": ""}
+    try:
+        with open(os.path.join(ROOT, "BUILD.json"), encoding="utf-8") as fh:
+            d = json.load(fh)
+        if isinstance(d, dict):
+            out["version"] = str(d.get("version") or "").lstrip("v")
+            out["released"] = str(d.get("released") or "")
+            out["commit"] = str(d.get("commit") or "")
+            if out["version"] or out["released"]:
+                out["source"] = "release"
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _read_version_file() -> dict:
+    out = {"version": "", "released": "", "source": ""}
+    path = os.path.join(ROOT, "VERSION")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                key, _, val = line.partition(":")
+                key, val = key.strip().lower(), val.strip()
+                if key in ("version", "released") and val:
+                    out[key] = val
+                    out["source"] = "file"
+    except OSError:
+        pass
+    # $Format:...$ placeholders survive a plain copy of the tree (they are
+    # only substituted by `git archive`); treat them as "no real value".
+    if "$Format:" in out["version"] + out["released"]:
+        out["version"] = out["released"] = ""
+        out["source"] = "template"
+    return out
+
+
+def _git_stamp() -> dict:
+    import subprocess
+    out = {"version": "", "released": "", "source": ""}
+    try:
+        desc = subprocess.run(
+            ["git", "-C", ROOT, "describe", "--tags", "--always", "--dirty"],
+            capture_output=True, text=True, timeout=2).stdout.strip()
+        when = subprocess.run(
+            ["git", "-C", ROOT, "log", "-1", "--format=%cd", "--date=short"],
+            capture_output=True, text=True, timeout=2).stdout.strip()
+        if desc:
+            out["version"] = desc.lstrip("v")
+            out["source"] = "git"
+        if when:
+            out["released"] = when
+    except Exception:                             # noqa: BLE001
+        pass
+    return out
+
+
+def _build_stamp() -> dict:
+    # Highest truth first: a release manifest (real date), then the VERSION
+    # file (tag via export-subst), then live git, then install mtime.
+    rel = _read_build_json()
+    if rel["source"] == "release":
+        return {"version": rel["version"] or "unknown",
+                "released": rel["released"], "commit": rel["commit"],
+                "source": "release"}
+    info = _read_version_file()
+    if not info["version"] or not info["released"]:
+        g = _git_stamp()
+        info["version"] = info["version"] or g["version"]
+        info["released"] = info["released"] or g["released"]
+        if g["source"]:
+            info["source"] = "git"
+    if not info["version"]:
+        info["version"] = "dev"
+    if not info["released"]:
+        # Honest fallback: when the install (or VERSION file) was written,
+        # not a claim about a published release.
+        try:
+            import datetime as _dt
+            info["released"] = _dt.date.fromtimestamp(
+                os.path.getmtime(os.path.join(ROOT, "VERSION"))).isoformat()
+            info["source"] = info["source"] or "mtime"
+        except OSError:
+            info["released"] = ""
+    return {"version": info["version"], "released": info["released"],
+            "source": info["source"] or "unknown"}
+
+
+BUILD = _build_stamp()
+
+
 DEFAULT_SETTINGS = {
     "units": "metric",              # metric | imperial
     "sex": "male",
@@ -454,6 +556,9 @@ class Api:
             # defaults). Distinct from having logged a weight (weights_count).
             "needs_setup": not s.get("_profile_set"),
             "weights_count": len(rows),
+            # What version of the code is running, and when it was published
+            # (git tag + commit date; "dev"/"unknown" outside a tagged tree).
+            "build": dict(BUILD),
             # Newest weigh-in, so the dock can prefill it and warn when the
             # user has gone too long without one (trend quality decays fast).
             "last_weight": ({
