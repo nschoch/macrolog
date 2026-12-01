@@ -687,6 +687,52 @@ no JS errors. Local: estimate_repair 55/0 (11 new); api 234; browser_check 185/0
 verify_add_food_flow 12/12; adaptive 53; icons 63; foods 41; providers 55; jev 21;
 photos 11; schema_migrate 10; auth_state 10/10; appjs_guard 11; scope scan 0.
 
+## Version control hygiene: tags 1.0.1–1.0.5 and PROGRESS.md brought in (2026-12-01)
+
+Closed the two gaps flagged after the 1.0.5 deploy.
+
+**Tags.** Today shipped five releases with no tags; only `v1.0.0` existed, so
+"1.0.5" existed only in a hand-written `BUILD.json` on the server and could not be
+rolled back to or diffed. Annotated tags now point at the exact deployed commits:
+`1.0.1`→`c4f23ef`, `1.0.2`→`873aa13`, `1.0.3`→`703f550`, `1.0.4`→`2cff9fc`,
+`1.0.5`→`9a2a864`.
+
+**Bare `1.0.x`, not `v1.0.x`** — deliberate, and not a style preference.
+`deploy/release.sh` writes `"version": "${TAG}"` straight into BUILD.json, and
+`server._git_stamp()` does `desc.lstrip("v")`; `/version` already publishes
+`"1.0.5"` with no `v`. Tagging `v1.0.5` would have made `git describe` and the
+published version disagree. Verified against the deployed commit:
+`git describe --tags 9a2a864` → `1.0.5`, matching what the site reports. `v1.0.0`
+predates that convention and is left alone; new tags follow the code, not the
+older tag.
+
+**PROGRESS.md** was at the workspace root, which is not a git repo — so ~86 KB of
+diagnosis, the psyllium label evidence, and every lesson above lived on one Mac
+with no history and no backup. Moved into the repo and committed (`ad4cb1d`),
+contents unchanged, initial commit of the file. Checked `.md/.py/.mjs/.sh/.yml`
+for references to the old path: none. A clone now carries the state memo, which is
+the point of a state memo.
+
+**Caveat to keep, not hide:** this makes git *consistent* with what shipped; it
+does not make the releases `release.sh` artifacts. They were hand-stamped rsyncs,
+and `/version`'s `source: "release"` on 1.0.1–1.0.5 claims a provenance it did not
+actually go through. The tags now make each one reproducible — `deploy/release.sh
+1.0.6` from here is the normal path — but the past five stamps were not produced
+that way. Next release should go through `release.sh` so the label stops being
+aspirational.
+
+**Suite re-verified after the move** (docs-only change, checked anyway):
+estimate_repair 55/0, browser_check 185/0 with no JS errors, verify_add_food_flow
+12/12, api 234, appjs_guard 11, scope scan 0, adaptive 53, icons 63, foods 41,
+providers 55, jev 21, photos 11, schema_migrate 10, auth_state 10/10. CI
+46759990519 success. Live app healthy at 1.0.5, untouched by this change.
+
+One test-run false alarm worth noting: `browser_check` reported `ok=0` because my
+`pkill -f "server.py --port 8"` pattern also killed the just-started server, and a
+leftover polluted instance answered instead — the suite's own "refusing to run: not
+an empty throwaway server" guard caught it. That guard earning its keep is the
+lesson; the sloppy pkill pattern is the mistake to avoid.
+
 **Still open, unchanged:** the 19 psyllium rows are unmigrated and their chip still
 replays 10 kcal until that food is re-reviewed and saved once; wide-viewport sheet
 clipping; and no deploy is tagged.
