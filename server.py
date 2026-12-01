@@ -59,11 +59,13 @@ if __name__ == "__main__":
 
 from app.adaptive import (accuracy_summary, adapt_targets, apply_calibration,
                           calibration_multipliers, macronutrient_targets,
-                          record_correction, tdee_from_formula, weight_trend,
+                          prediction_from_raw, record_correction,
+                          tdee_from_formula, weight_trend,
                           bmr_from_formula, KCAL_PER_KG)
 from app.database import Database
-from app.vision import (PROVIDER_KINDS, ProviderError, estimate_meal,
-                        estimate_photo, estimate_text, provider_default_base,
+from app.vision import (PROVIDER_KINDS, ImageTooLarge, ProviderError,
+                        estimate_meal, estimate_photo, estimate_text,
+                        provider_default_base,
                         env_key_for, _same_base,
                         provider_default_model, provider_env_key,
                         provider_key_source)
@@ -481,12 +483,15 @@ class Api:
         path, mime = upload
         try:
             meal, provider, model = estimate_photo(path, get_settings(owner))
+        except ImageTooLarge:
+            _unlink(path)
+            return 413, {"error": "image is too large to process"}
         except ProviderError as e:
             _unlink(path)
             return 502, {"error": f"all providers failed: {e}"}
-        except Exception as e:
+        except Exception:
             _unlink(path)
-            return 500, {"error": f"{type(e).__name__}: {e}"}
+            return 500, {"error": "estimate failed; see server log"}
         meal = _genericize_estimate(meal)
         if not meal["items"] and not meal["calories"]:
             _unlink(path)
@@ -496,7 +501,8 @@ class Api:
         if s.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "calibrated": changed, "temp_photo": os.path.basename(path)}
+               "raw": meal.get("_raw"),
+               "calibrated": meal.get("calibration"), "temp_photo": os.path.basename(path)}
         errs = meal.get("_provider_errors")
         if errs:
             out["warning"] = _provider_warning(errs)
@@ -524,14 +530,18 @@ class Api:
             meal, provider, model = estimate_meal(images, text or None,
                                                   get_settings(owner))
             meal = _genericize_estimate(meal)
+        except ImageTooLarge:
+            for path in images:
+                _unlink(path)
+            return 413, {"error": "image is too large to process"}
         except ProviderError as e:
             for path in images:
                 _unlink(path)
             return 502, {"error": f"all providers failed: {e}"}
-        except Exception as e:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             for path in images:
                 _unlink(path)
-            return 500, {"error": f"{type(e).__name__}: {e}"}
+            return 500, {"error": "estimate failed; see server log"}
         if not meal["items"] and not meal["calories"]:
             for path in images:
                 _unlink(path)
@@ -541,7 +551,8 @@ class Api:
         if cur.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "calibrated": changed,
+               "raw": meal.get("_raw"),
+               "calibrated": meal.get("calibration"),
                # Client keeps these and hands them back on save so every photo
                # ends up attached to the meal rather than orphaned in tmp.
                "temp_photos": [os.path.basename(p) for p in images]}
@@ -578,10 +589,12 @@ class Api:
             meal, provider, model = estimate_meal(paths, text or None,
                                                   get_settings(owner))
             meal = _genericize_estimate(meal)
+        except ImageTooLarge:
+            return 413, {"error": "image is too large to process"}
         except ProviderError as e:
             return 502, {"error": f"all providers failed: {e}"}
-        except Exception as e:  # noqa: BLE001
-            return 500, {"error": f"{type(e).__name__}: {e}"}
+        except Exception:  # noqa: BLE001
+            return 500, {"error": "estimate failed; see server log"}
         if not meal["items"] and not meal["calories"]:
             return 422, {"error": meal.get("notes") or "no food recognized in image"}
         cur = get_settings(owner)
@@ -589,7 +602,8 @@ class Api:
         if cur.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "calibrated": changed, "photos": names}
+               "raw": meal.get("_raw"),
+               "calibrated": meal.get("calibration"), "photos": names}
         try:
             if paths:
                 out["crosscheck"] = JEVC.crosscheck(
@@ -614,8 +628,8 @@ class Api:
             meal = _genericize_estimate(meal)
         except ProviderError as e:
             return 502, {"error": f"all providers failed: {e}"}
-        except Exception as e:
-            return 500, {"error": f"{type(e).__name__}: {e}"}
+        except Exception:
+            return 500, {"error": "estimate failed; see server log"}
         if not meal["items"] and not meal["calories"]:
             return 422, {"error": meal.get("notes") or "no food recognized in that description"}
         # NOTE: don't reuse `s` for the settings dict — it would shadow the
@@ -625,7 +639,8 @@ class Api:
         if cur.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "calibrated": changed}
+               "raw": meal.get("_raw"),
+               "calibrated": meal.get("calibration")}
         errs = meal.get("_provider_errors")
         if errs:
             out["warning"] = _provider_warning(errs)
@@ -676,7 +691,11 @@ class Api:
                 _unlink(t)
             return 400, {"error": "add a description or components "
                                   "(calories may be 0 for supplements)"}
-        final_path = _store_photos([_promote_photo(x) for x in tmp_list])
+        # DB first, photos second. The old order promoted (moved) the photo
+        # files BEFORE the insert, so any DB failure left photos stranded in
+        # the permanent store that no meal owns -- un-referenceable, and
+        # outside the owner-scoped orphan sweep until a full maintenance pass.
+        # Temp uploads themselves are cleaned by the 6h temp sweep either way.
         mid = db.add_meal(
             date=d, ts=ts,
             # `kind` is legacy metadata (Apple Health only); the UI no longer
@@ -687,13 +706,24 @@ class Api:
             fiber=meal.get("fiber") or 0,
             confidence=_num(body.get("confidence") if body.get("confidence") not in (None, "")
                             else 0.5, "confidence", 1.0),
-            photo_path=final_path, source=str(source or "photo")[:20],
+            photo_path=None, source=str(source or "photo")[:20],
             provider=(str(body.get("provider") or "").lower()
                       if str(body.get("provider") or "").lower() in PROVIDER_KINDS else ""),
             model=str(body.get("model") or "")[:60],
             raw_json=json.dumps(body.get("raw") or {})[:8000], owner=owner)
-        if items:
-            db.replace_meal_items(mid, items)
+        try:
+            if items:
+                db.replace_meal_items(mid, items)
+            if tmp_list:
+                final_path = _store_photos([_promote_photo(x) for x in tmp_list])
+                if final_path:
+                    db.execute("UPDATE meals SET photo_path=? WHERE id=? AND owner=?",
+                               (final_path, mid, owner))
+        except Exception:
+            # The row exists but its children failed: remove it so no meal is
+            # left without its items/photos. Temp uploads stay for retry/sweep.
+            db.delete_meal(mid, owner=owner)
+            raise
         _maybe_adapt(s, owner=owner)
         return 201, {"id": mid, **_day_summary(d, owner)}
 
@@ -820,7 +850,13 @@ class Api:
             fields["description"] = str(body.get("description") or "")[:200]
         for k in ("calories", "protein", "carbs", "fat", "fiber"):
             if k in body:
-                fields[k] = _num(body[k], k, NUM_LIMITS[k])
+                # Same signed range as POST_meals: a negative edit must hit the
+                # "cannot be negative" check below, not an opaque 400 here.
+                fields[k] = _num(body[k], k, NUM_LIMITS[k],
+                                 lo=-NUM_LIMITS[k])
+        if any(fields.get(k, 0) < 0 for k in
+               ("calories", "protein", "carbs", "fat", "fiber")):
+            return 400, {"error": "calories and macros cannot be negative"}
         if "date" in body and body.get("date"):
             body = {**body, "date": _iso_date(body["date"])}
         new_date = old["date"]
@@ -843,9 +879,20 @@ class Api:
             return 400, {"error": "no editable fields supplied"}
         new = dict(old)
         new.update(fields)
+        # The learner measures the user's edit against what the MODEL said,
+        # not against the calibrated (or previously edited) stored values:
+        # raw_json holds the pre-calibration estimate the client saved.
+        try:
+            raw_payload = json.loads(old["raw_json"] or "{}")
+        except (TypeError, ValueError):
+            raw_payload = {}
         n = record_correction(db, mid, {
             "calories": old["calories"], "protein": old["protein"],
-            "carbs": old["carbs"], "fat": old["fat"]}, new, int(time.time()))
+            "carbs": old["carbs"], "fat": old["fat"],
+            # The calibrator's gate: only a server-stored, real provider
+            # counts as a model estimate worth learning from.
+            "provider": old["provider"]}, new, int(time.time()),
+            prediction=prediction_from_raw(raw_payload))
         s = get_settings(owner)
         _maybe_adapt(s, owner=owner)
         summary_dates = {old["date"], new_date}
@@ -1144,8 +1191,10 @@ class Api:
             "body_fat": [dict(r) for r in db.query("SELECT date,value FROM body_fat WHERE owner=? ORDER BY date", (owner,))],
             "exercises": [dict(r) for r in db.query("SELECT date,name,calories FROM exercises WHERE owner=? ORDER BY date", (owner,))],
             "corrections": [dict(r) for r in db.query(
-                "SELECT m.date, m.description, e.field, e.predicted, e.actual "
-                "FROM estimates e JOIN meals m ON m.id=e.meal_id WHERE m.owner=? ORDER BY e.logged_at", (owner,))],
+                "SELECT m.id AS meal_id, m.date, m.description, e.field, "
+                "e.predicted, e.actual, e.pred_source "
+                "FROM estimates e JOIN meals m ON m.id=e.meal_id "
+                "WHERE m.owner=? ORDER BY e.logged_at", (owner,))],
             "accuracy": accuracy_summary(db, owner),
             "multipliers": {f: calibration_multipliers(db, f, owner=owner)
                             for f in ("calories", "protein", "carbs", "fat")},
@@ -1693,7 +1742,9 @@ def _num(v, name: str, hi: float, lo: float = 0.0, clamp_low: bool = False) -> f
         raise ValueError(f"{name} must be a number")
     try:
         x = float(v)
-    except ValueError:
+    except (ValueError, OverflowError):
+        # OverflowError: float(10**400) -- a huge JSON int from a hand-built
+        # request used to escape as a 500 on every numeric endpoint.
         raise ValueError(f"{name} must be a number") from None
     if not math.isfinite(x):
         raise ValueError(f"{name} must be a finite number")
@@ -2108,6 +2159,12 @@ def _downscale_photo(path: str, max_dim: int = 1600, quality: int = 85) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
         return path
+    try:
+        from app.vision import is_bomb_image
+        if is_bomb_image(path):
+            return path          # never decode a bomb to "optimize" it
+    except Exception:
+        pass
     try:
         from PIL import Image, ImageOps
     except Exception:
@@ -2816,10 +2873,13 @@ class Handler(BaseHTTPRequestHandler):
                 st, pl = 404, {"error": "unknown endpoint"}
         except ValueError as e:
             st, pl = 400, {"error": f"bad input: {e}"}
-        except Exception as e:
+        except Exception:
+            # Full detail stays in the server log; the client gets a generic
+            # 500. Exception strings routinely contain filesystem paths and
+            # upstream response bodies, which must not cross to the browser.
             import traceback
             traceback.print_exc()
-            st, pl = 500, {"error": f"{type(e).__name__}: {e}"}
+            st, pl = 500, {"error": "internal error"}
         return self._json(st, pl)
 
     def _photo(self, name):

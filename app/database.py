@@ -98,7 +98,11 @@ CREATE TABLE IF NOT EXISTS estimates (
     actual       REAL    NOT NULL,
     abs_error    REAL    NOT NULL,
     rel_error    REAL    NOT NULL,
-    logged_at    INTEGER NOT NULL
+    logged_at    INTEGER NOT NULL,
+    -- What `predicted` measures against: 'model' = the model's pre-calibration
+    -- estimate (true model error); 'saved_estimate' = the meal as it was
+    -- logged (calibrated or older rows). See adaptive.PRED_SOURCE_*.
+    pred_source  TEXT    NOT NULL DEFAULT 'model'
 );
 
 -- Indexes that do NOT reference owner are safe to create during executescript on
@@ -195,6 +199,14 @@ class Database:
         if "detail" not in cols:
             self._conn.execute(
                 "ALTER TABLE meal_items ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
+        # estimates.pred_source: existing rows recorded `predicted` as the meal
+        # *as saved* (possibly calibrated), which is not true model error.
+        # Tag them honestly instead of letting them masquerade as 'model'.
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(estimates)")}
+        if "pred_source" not in cols:
+            self._conn.execute(
+                "ALTER TABLE estimates ADD COLUMN pred_source TEXT "
+                "NOT NULL DEFAULT 'saved_estimate'")
         # Drop every legacy UNIQUE index that keys on date WITHOUT owner, then
         # (re)create the owner-scoped ones. Pre-multi-user databases enforced one
         # row per date across the whole household; once several OIDC users share

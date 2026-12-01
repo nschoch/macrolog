@@ -15,11 +15,19 @@ Two feedback loops, both borrowed in spirit from MacroFactor:
 """
 from __future__ import annotations
 
+import math
+import re
 import statistics
 from datetime import date, timedelta
 
 # ---------------------------------------------------------------- constants
 KCAL_PER_KG = 7700.0
+# A correction is one user edit of a model's estimate. Beyond a 2x error either
+# way (|actual/predicted - 1| > CORRECTION_MAX_REL) the edit is a typo, a
+# different portion, or someone fixing junk -- not a usable bias signal. The
+# mean-based calibration_multipliers() has no median protection, so one bad
+# pair can otherwise dominate a whole food group.
+CORRECTION_MAX_REL = 1.0
 MIN_TARGET_ADJUST = 50.0     # never move the target by a trivially small amount
 MAX_TARGET_STEP = 150.0      # max change per weekly review
 SMOOTHING = 0.6              # fraction of the computed correction to apply
@@ -29,11 +37,37 @@ MIN_TREND_DAYS = 14          # at least two weeks of trend data
 MIN_LOGGED_DAYS = 10         # intake coverage before trusting maintenance
 MIN_INTAKE_COVERAGE = 0.70    # at least 70% of days in the window
 MIN_INTAKE_BMR_FRACTION = 0.80  # below this, intake logging is likely incomplete
+# The estimate review sheet shows one rounded value per item, and the save path
+# re-sums those items into the meal total (meal.total == SUM(items) is a
+# stored invariant). Calibrating each item with round(macro * mult, 1) can then
+# drift the total by at most this many kcal vs. round(sum * mult, 1). 2 kcal is
+# within a gram of protein either way -- far below the 50 kcal target deadband
+# and the 2x correction outlier gate above -- and it is what lets the client
+# keep re-summing items as its source of truth.
+CALORIE_TOLERANCE_KCAL = 2.0
 
+# Order matters WITHIN each pass of food_group(): the first group whose key
+# matches wins. protein_plain leads so a meat qualifier wins wherever it sits
+# ("chicken caesar salad"); produce second claims the pure-vegetable heads
+# ("kale chips", "eggplant parmesan" -- eggplant is a key here and word
+# matching keeps "egg" out of it); fried/sauces/oily follow; sweets before
+# starch so "pancake mix" stays a treat; alcohol LAST among keyword groups so
+# its short fragments ("ale", "gin", "ipa") never outrank a real food word --
+# "kale", "grape", "ginger" all resolve earlier or to "other".
 FOOD_GROUPS = [
-    ("alcohol", ("beer", "wine", "liquor", "cocktail", "vodka", "whiskey",
-                 "tequila", "rum", "cider", "sake", "ipa", "lager", "stout",
-                 "ale", "shot", "margarita", "gin", "bourbon")),
+    ("protein_plain", ("chicken breast", "chicken", "turkey", "lean beef",
+                       "pork loin", "eggs", "egg whites", "egg white", "tofu",
+                       "tempeh", "white fish", "cod", "tilapia",
+                       "shrimp", "prawn", "whey", "protein shake",
+                       "cottage cheese", "greek yogurt", "edamame", "seitan")),
+    ("produce", ("salad", "lettuce", "spinach", "kale", "broccoli", "cauliflower",
+                 "carrot", "cucumber", "tomato", "pepper", "zucchini", "squash",
+                 "bean sprout", "green bean", "asparagus", "cabbage", "onion",
+                 "garlic", "fruit", "apple", "banana", "orange", "berry",
+                 "mango", "pineapple", "watermelon", "grape", "kiwi", "pear",
+                 "peach", "plum", "eggplant", "mushroom", "celery", "beet",
+                 "artichoke", "corn", "pea", "strawberr", "blueberr",
+                 "raspberr", "brussels")),
     ("fried_fast", ("fry", "fries", "burger", "pizza", "chicken nugget",
                     "taco", "burrito", "doner", "kebab", "corn dog", "onion ring")),
     ("sauces_dressed", ("dressing", "sauce", "gravy", "ketchup", "mayo",
@@ -45,28 +79,87 @@ FOOD_GROUPS = [
                 "pastry", "croissant", "muffin", "pie", "brownie", "gelato",
                 "yogurt parfait", "granola", "honey", "syrup", "juice", "soda",
                 "smoothie", "latte", "frappuccino", "bubble tea")),
-    ("protein_plain", ("chicken breast", "turkey", "lean beef", "pork loin",
-                       "egg", "tofu", "tempeh", "white fish", "cod", "tilapia",
-                       "shrimp", "prawn", "whey", "protein shake",
-                       "cottage cheese", "greek yogurt", "edamame", "seitan")),
     ("starch", ("rice", "pasta", "noodle", "potato", "sweet potato", "bread",
                 "oat", "quinoa", "couscous", "wrap", "tortilla", "bagel",
                 "cereal", "grits", "polenta", "barley", "farro", "ramen",
                 "pancake", "waffle")),
-    ("produce", ("salad", "lettuce", "spinach", "kale", "broccoli", "cauliflower",
-                 "carrot", "cucumber", "tomato", "pepper", "zucchini", "squash",
-                 "bean sprout", "green bean", "asparagus", "brussels", "cabbage",
-                 "onion", "garlic", "fruit", "apple", "banana", "orange", "berry",
-                 "strawberr", "blueberr", "raspberr", "mango", "pineapple",
-                 "watermelon", "grape", "kiwi", "pear", "peach", "plum")),
+    ("alcohol", ("beer", "wine", "liquor", "cocktail", "vodka", "whiskey",
+                 "tequila", "rum", "cider", "sake", "ipa", "lager", "stout",
+                 "ale", "shot", "margarita", "gin", "bourbon")),
 ]
+
+# Keys that may claim the HEAD slot (the first word of the description):
+# food_group() checks the head pass before the whole-word pass, so the leading
+# noun of a compound name decides the group ("rice cake" -> starch via the
+# head "rice"... when it leads). Unambiguous produce nouns only: deliberately
+# NOT "berry"/"grape"/"pea"/"beet" -- those are stem-ambiguous and could claim
+# the head slot of an unrelated fused word. They still match whole-word in the
+# second pass. "eggplant" leads here so the produce head pass claims it before
+# the second pass's protein scan (the bare "egg" stem is gone from protein,
+# but the head pass makes the intent explicit and order-independent).
+_HEAD_KEYS = frozenset({
+    "salad", "lettuce", "spinach", "kale", "broccoli", "cauliflower", "carrot",
+    "cucumber", "tomato", "pepper", "zucchini", "squash", "asparagus",
+    "cabbage", "onion", "garlic", "fruit", "apple", "banana", "orange",
+    "mango", "pineapple", "watermelon", "kiwi", "pear", "peach", "plum",
+    "eggplant", "mushroom", "celery", "artichoke", "corn", "strawberr",
+    "blueberr", "raspberr", "brussels",
+})
+
+# Deliberate word-prefix keys ("oat" must still catch "oatmeal", "egg" must
+# catch "eggs") get a leading word boundary only; every other key matches only
+# as a whole word so "kale chips" never matches "ale" and "gin" never hides in
+# "ginger tea".
+_PREFIX_KEYS = frozenset({
+    # Stems that must keep matching their inflections:
+    "strawberr", "blueberr", "raspberr", "brussels", "oat", "egg", "grape",
+    "bean", "pea", "beet", "berry",
+    # Short keys that are common word fragments: leading-boundary matching is
+    # what keeps "kale chips" out of alcohol ("ale"), "bar" out of beer
+    # ("ipa"), and "legal" out of liquor ("gin").
+    "cider", "ale", "gin", "fry", "pie", "ipa",
+})
+
+
+def _key_match(key: str, low: str, pos: bool = False) -> bool:
+    """Word-boundary membership test for one group key.
+
+    Whole-word by default. Prefix stems in _PREFIX_KEYS use a leading \\b only
+    so they still match their inflections ("oatmeal", "eggs", "strawberries"),
+    while a word like "goat" or "legal" cannot match them. With pos=True the
+    key must start at word position 0 (head-noun pass).
+    """
+    if pos:
+        # Head-noun pass: the key must START the description (position 0). It
+        # may continue into the same word ("oatmeal" head-matches "oat"), but
+        # a fragment that only appears mid-word ("ale" in "kale") is not the
+        # head. Ambiguous short stems (berry/grape/pea/beet/egg) are excluded
+        # from _HEAD_KEYS so they cannot claim the head slot at all and only
+        # match whole-word in the second pass.
+        return low.startswith(key)
+    pat = r"\b" + re.escape(key) + ("" if key in _PREFIX_KEYS else r"\b")
+    return re.search(pat, low) is not None
 
 
 def food_group(text: str) -> str:
-    """Map free text to a coarse group used for bias correction."""
-    low = (text or "").lower()
+    """Map free text to a coarse group used for bias correction.
+
+    Two passes: first any group whose key is the *head* (first word) of the
+    description, then any whole-word key anywhere, in FOOD_GROUPS order. The
+    head pass keeps the list order from mattering for compound names
+    ("blueberry muffin" is sweets, "rice cake" is starch, "chicken caesar
+    salad" is protein), while word-boundary matching keeps fragments from
+    misfiring ("kale chips" is not alcohol via "ale").
+    """
+    low = (text or "").strip().lower()
+    if not low:
+        return "other"
     for group, keys in FOOD_GROUPS:
-        if any(k in low for k in keys):
+        head_keys = [k for k in keys if k in _HEAD_KEYS]
+        if head_keys and any(_key_match(k, low, pos=True) for k in head_keys):
+            return group
+    for group, keys in FOOD_GROUPS:
+        if any(_key_match(k, low) for k in keys):
             return group
     return "other"
 
@@ -361,24 +454,152 @@ def calibration_multipliers(db, field: str = "calories", min_samples: int = 3,
     return out
 
 
-def record_correction(db, meal_id: int, old: dict, new: dict, ts_now: int) -> int:
-    """Store estimate-vs-actual pairs whenever a logged meal is edited."""
+# What a stored correction's "predicted" column means:
+#   model          -> the model's own pre-calibration numbers (the true
+#                     estimate). A correction measured against this is real
+#                     model error, so learned multipliers CONVERGE: calibrating
+#                     an estimate by 1.3 that was 30% low yields a residual
+#                     ratio ~1.0 instead of a self-cancelling fade.
+#   saved_estimate -> rows saved the meal *as logged* (calibrated or
+#                     user-adjusted values); measuring against them measures
+#                     the user's edit against the user's edit -- which makes
+#                     the learner fade toward 1.0 instead of the true bias.
+# record_correction prefers the pre-calibration prediction; multipliers fall
+# back to saved_estimate rows so history learned before this fix is not lost.
+PRED_SOURCE_MODEL = "model"
+PRED_SOURCE_SAVED = "saved_estimate"
+
+
+def prediction_from_raw(raw):
+    """Extract the model's PRE-calibration meal numbers from a saved raw
+    estimate payload. Returns None when nothing usable is there (no dict, all
+    zeros) so the caller can fall back to the saved-as-logged values.
+
+    The client saves the estimate response's `raw` verbatim (the model's own
+    JSON: total_calories... / totals / items), which calibration never touches.
+    """
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for field in ("calories", "protein", "carbs", "fat"):
+        v = raw.get(f"total_{field}")
+        if v is None:
+            v = raw.get(f"{field}_total")
+        if v is None:
+            v = raw.get(field)
+        try:
+            x = float(v)
+        except (TypeError, ValueError, OverflowError):
+            x = 0.0
+        out[field] = x if math.isfinite(x) and x > 0 else 0.0
+    if not any(out.values()):
+        # No top-level totals: derive from the model's own item list.
+        for it in (raw.get("items") or []):
+            if not isinstance(it, dict):
+                continue
+            for field in ("calories", "protein", "carbs", "fat"):
+                try:
+                    x = float(it.get(field) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(x) and x > 0:
+                    out[field] += x
+    return out if any(out.values()) else None
+
+
+def record_correction(db, meal_id: int, old: dict, new: dict, ts_now: int,
+                      prediction: dict | None = None) -> int:
+    """Store estimate-vs-actual pairs when a MODEL estimate is corrected.
+
+    Only the FIRST edit of a meal trains the calibrator: after that the stored
+    value is whatever the user last typed, and measuring against it would learn
+    from the user's nudges (100->150->225->... would inflate the multiplier)
+    rather than from the model's error.
+
+    `old["provider"]` is the gate: it is written server-side from the estimate
+    response and checked against the provider registry, so hand-typed meals
+    ("" provider) and legacy rows never train the loop. The estimate row is the
+    write-once marker that enforces first-edit-only.
+
+    `prediction` carries the model's PRE-calibration numbers (the server
+    derives it from the saved raw estimate). Without it we fall back to the
+    saved-as-logged values and tag the row `saved_estimate`; those rows still
+    train the loop, but are distinguishable from true model-error rows.
+    """
+    if str(old.get("provider") or "").strip().lower() in ("", "stub"):
+        return 0
+    if db.one("SELECT 1 FROM estimates WHERE meal_id=? LIMIT 1", (meal_id,)):
+        return 0
+    pred_src = PRED_SOURCE_MODEL if prediction else PRED_SOURCE_SAVED
     rows = []
     for field in ("calories", "protein", "carbs", "fat"):
-        pred, act = float(old.get(field) or 0), float(new.get(field) or 0)
+        base = prediction if prediction else old
+        try:
+            pred = float(base.get(field) or 0)
+            act = float(new.get(field) or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
         if pred <= 0 or act <= 0 or abs(act - pred) < 1e-6:
             continue
+        rel = abs(act - pred) / pred
+        if rel > CORRECTION_MAX_REL:
+            continue
         rows.append((meal_id, field, pred, act, abs(act - pred),
-                     abs(act - pred) / pred, ts_now))
+                     rel, ts_now, pred_src))
     if rows:
         db.executemany(
             "INSERT INTO estimates(meal_id,field,predicted,actual,abs_error,"
-            "rel_error,logged_at) VALUES(?,?,?,?,?,?,?)", rows)
+            "rel_error,logged_at,pred_source) VALUES(?,?,?,?,?,?,?,?)", rows)
     return len(rows)
 
 
+def _scaled_fields(value, mult):
+    """A numeric meal field scaled by `mult`, clamped to NUM_LIMITS-style
+    sanity. Returns None when the field is absent or not a number so the
+    caller can leave it untouched."""
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if x <= 0:
+        return x if x == 0 else None
+    if x > 100000:
+        # Out-of-band number in a stored raw payload; leave the field alone.
+        return None
+    return round(x * mult, 1)
+
+
+def _scale_items(items, mult):
+    """Scale every component's macros by `mult`.
+
+    Items are scaled in a copy so the same estimate dict can be re-run (the
+    review sheet keeps editing the same object); grams/names are untouched.
+    Fiber scales with the rest of the macros and stays a SUBSET of the scaled
+    carbs it sits inside.
+    """
+    out = []
+    for it in (items or []):
+        if not isinstance(it, dict):
+            continue
+        row = dict(it)
+        for k in ("calories", "protein", "carbs", "fat", "fiber"):
+            if k in row:
+                v = _scaled_fields(row[k], mult)
+                if v is not None:
+                    row[k] = v
+        out.append(row)
+    return out
+
+
 def apply_calibration(meal: dict, multipliers: dict):
-    """Scale an estimate by learned per-group bias. Returns (meal, changed)."""
+    """Scale an estimate by learned per-group bias. Returns (meal, changed).
+
+    Totals AND components are scaled with the same multiplier: the save path
+    re-sums items into the meal total (meal.total == SUM(items)), so scaling
+    only the totals would be silently discarded whenever a meal has components
+    -- which is every photo estimate. Fiber is a subset of carbs, so it scales
+    too (inside the scaled carbs, not added on top).
+    """
     if not multipliers:
         return meal, False
     group = food_group(f"{meal.get('description', '')} {meal.get('kind', '')}")
@@ -386,8 +607,13 @@ def apply_calibration(meal: dict, multipliers: dict):
     if not mult or abs(mult - 1.0) < 0.02:
         return meal, False
     adjusted = dict(meal)
+    if "items" in adjusted:
+        adjusted["items"] = _scale_items(adjusted.get("items"), mult)
     for field in ("calories", "protein", "carbs", "fat"):
-        adjusted[field] = round(float(meal.get(field) or 0) * mult, 1)
+        v = _scaled_fields(meal.get(field), mult)
+        if v is not None:
+            adjusted[field] = v
+    adjusted["calibration"] = {"group": group, "mult": mult}
     adjusted["notes"] = (meal.get("notes", "") +
                          f" [calibrated {group} x{mult}]").strip()
     return adjusted, True

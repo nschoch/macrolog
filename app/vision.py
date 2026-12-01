@@ -18,6 +18,7 @@ import json
 import math
 import re
 import os
+import struct
 import urllib.error
 import urllib.request
 
@@ -134,7 +135,12 @@ class ProviderError(Exception):
 # Image helpers
 # --------------------------------------------------------------------------
 def encode_image(path: str, max_dim: int = 1024, quality: int = 82) -> tuple[str, str]:
-    """Return (base64_data, mime_type), downscaling with Pillow when present."""
+    """Return (base64_data, mime_type), downscaling with Pillow when present.
+
+    Raises ImageTooLarge for a decompression bomb / absurd-dimension upload:
+    neither the Pillow decode nor the raw-bytes fallback may run on it."""
+    if is_bomb_image(path):
+        raise ImageTooLarge(path)
     raw_bytes = None
     try:
         from PIL import Image  # type: ignore
@@ -298,6 +304,61 @@ def normalize(data: dict) -> dict:
     if not out["description"] and clean_items:
         out["description"] = ", ".join(i["name"] for i in clean_items[:4])
     return out
+
+
+# Decompression-bomb protection for every path that decodes an uploaded image
+# (Pillow decode or upstream provider). A small PNG can claim ~4.29e9 pixels;
+# Pillow refuses >~178M by default, so we refuse earlier, at sizes that could
+# actually exhaust this box. Phones never produce 50MP stills, so the caps are
+# invisible to real photos.
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_EDGE = 15_000
+
+
+def image_dimensions(path: str) -> tuple[int, int] | None:
+    """(width, height) read from the header WITHOUT decoding pixels, via pure
+    stdlib for PNG (4.29e9-pixel bombs are PNGs) and Pillow for the rest.
+    Returns None when the format cannot be identified (HEIC needs Pillow)."""
+    with open(path, "rb") as fh:
+        head = fh.read(33)
+    if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
+        try:
+            w, h = struct.unpack(">II", head[16:24])
+        except struct.error:
+            return None
+        return (int(w), int(h))
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        return None
+    try:
+        with Image.open(path) as im:
+            return (int(im.size[0]), int(im.size[1]))
+    except Exception:
+        return None
+
+
+class ImageTooLarge(Exception):
+    """Uploaded image exceeds the decode-capacity guard (decompression bomb
+    or absurd dimensions). Raised BEFORE any provider sees the bytes."""
+
+
+def _check_images(paths: list[str]) -> None:
+    for path in paths:
+        if is_bomb_image(path):
+            raise ImageTooLarge(path)
+
+
+def is_bomb_image(path: str) -> bool:
+    """True if the image exceeds MAX_IMAGE_PIXELS / MAX_IMAGE_EDGE.
+    Undetectable formats (no Pillow, HEIC header) are not rejected here; the
+    Pillow decode path still enforces its own default bomb limit."""
+    dims = image_dimensions(path)
+    if not dims:
+        return False
+    w, h = dims
+    return (w or 0) > MAX_IMAGE_EDGE or (h or 0) > MAX_IMAGE_EDGE \
+        or (w or 0) * (h or 0) > MAX_IMAGE_PIXELS
 
 
 def _num(v, default: float = 0.0) -> float:
@@ -765,23 +826,29 @@ def provider_key_source(entry: dict) -> str | None:
     return None
 
 
-_OLLAMA_REACH_CACHE = {"ts": 0.0, "ok": False}
+# Liveness cache keyed BY BASE URL: a household with a second Ollama (another
+# box) must not inherit the first host's up/down state. Each URL entry expires
+# after 30s; the map is tiny (a handful of hosts) so no eviction policy needed.
+_OLLAMA_REACH_CACHE: dict = {}
 
 
 def _ollama_reachable(base_url: str) -> bool:
-    """Cached (30s) liveness probe so we don't mark ollama ready when down."""
+    """Cached (30s, per base URL) liveness probe so we don't mark ollama
+    ready when down -- nor mark it down because a DIFFERENT host is."""
     import time as _t
     now = _t.time()
-    if now - _OLLAMA_REACH_CACHE["ts"] < 30:
-        return _OLLAMA_REACH_CACHE["ok"]
+    key = base_url.rstrip("/")
+    hit = _OLLAMA_REACH_CACHE.get(key)
+    if hit and now - hit[0] < 30:
+        return hit[1]
     ok = False
     try:
-        req = urllib.request.Request(base_url.rstrip("/") + "/api/tags", method="GET")
+        req = urllib.request.Request(key + "/api/tags", method="GET")
         with _OPENER.open(req, timeout=1.5) as r:
             ok = r.status == 200
     except Exception:
         ok = False
-    _OLLAMA_REACH_CACHE.update(ts=now, ok=ok)
+    _OLLAMA_REACH_CACHE[key] = (now, ok)
     return ok
 
 
@@ -868,6 +935,7 @@ def _run_chain(call, settings: dict) -> tuple[dict, str, str]:
 
 def estimate_photo(image_path: str, settings: dict) -> tuple[dict, str, str]:
     """Try each provider in order. Returns (meal_dict, provider, model)."""
+    _check_images([image_path])
     return _run_chain(lambda p: p.estimate(image_path), settings)
 
 
@@ -880,4 +948,5 @@ def estimate_meal(images: list[str], text: str | None,
                   settings: dict) -> tuple[dict, str, str]:
     """Merged path: any number of photos (food and/or label) plus optional
     free-text context, resolved by the same provider chain."""
+    _check_images(images)
     return _run_chain(lambda p: p.estimate_meal(images, text), settings)

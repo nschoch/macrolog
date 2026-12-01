@@ -104,11 +104,13 @@ check("estimate items carry a detail field",
       all("detail" in i for i in est.get("items", [])), str(est.get("items"))[:160])
 temp_path = e.get("temp_photo")
 
-# 3. save meal
+# 3. save meal — exactly the numbers from the (stub) estimate, no edit yet.
+# The first edit is the correction, mirroring the real app: save the estimate
+# as-is, then the user fixes the number once.
 st, m = req("/api/meals", "POST", {
     "description": "grilled chicken rice bowl", "calories": 620, "protein": 45,
     "carbs": 70, "fat": 18, "kind": "lunch", "source": "photo",
-    "confidence": 0.7, "provider": e.get("provider", ""), "model": e.get("model", ""),
+    "confidence": 0.7, "provider": "openrouter", "model": "m-1",
     "photo_path": temp_path, "raw": est})
 check("save meal 201", st == 201, str(m)[:120])
 meal_id = m.get("id")
@@ -145,10 +147,136 @@ st, u = req(f"/api/meals/{meal_id}", "PATCH", {"calories": 700, "protein": 50})
 check("patch meal 200", st == 200, str(u)[:120])
 check("correction recorded", u.get("corrections_recorded", 0) >= 1, str(u.get("corrections_recorded")))
 
+# 5b. calibration lands: once a food group has learned a multiplier, the
+# estimate response must scale ITEMS (not just totals) and carry the
+# calibration descriptor, so a saved meal keeps meal.total == SUM(items).
+for i in range(3):
+    st, mm = req("/api/meals", "POST", {
+        "description": "steamed broccoli and chicken", "calories": 400,
+        "protein": 40, "carbs": 20, "fat": 15, "source": "photo",
+        "provider": "openrouter", "model": "m-1",
+        "items": [{"name": "Chicken breast", "calories": 300, "protein": 40,
+                   "carbs": 0, "fat": 12},
+                  {"name": "Broccoli", "calories": 100, "protein": 8,
+                   "carbs": 20, "fat": 0}]})
+    if st == 201 and mm.get("id"):
+        req(f"/api/meals/{mm['id']}", "PATCH",
+            {"calories": 520, "protein": 52, "carbs": 26, "fat": 19,
+             "items": [{"name": "Chicken breast", "calories": 390,
+                        "protein": 52, "carbs": 0, "fat": 15.6},
+                       {"name": "Broccoli", "calories": 130, "protein": 10.4,
+                        "carbs": 26, "fat": 3.4}]})
+st, se = req("/api/settings")
+mult = se.get("multipliers", {})
+check("calibration: protein_plain multiplier learned via API",
+      mult.get("protein_plain", 1.0) > 1.0, str(mult))
+st, ce = req("/api/estimate-text", "POST",
+             {"text": "steamed broccoli and chicken"})
+cest = ce.get("estimate", {}) or {}
+cal = ce.get("calibrated")
+check("calibration: estimate reports the multiplier",
+      bool(cal) and (cal.get("mult") or 0) > 1.0, str(cal))
+if cal:
+    raw_items = cest.get("items") or []
+    base_items = sum(i.get("calories", 0) for i in raw_items)
+    check("calibration: estimate items are scaled (not only totals)",
+          base_items > 0 and abs(base_items - cest.get("calories", 0))
+          <= 0.15 * cest.get("calories", 0),
+          f"items={base_items} total={cest.get('calories')}")
+    # and it survives the save round-trip: totals re-sum from calibrated items
+    st, sm = req("/api/meals", "POST", {
+        "description": "steamed broccoli and chicken", "calories": 400,
+        "source": "photo", "provider": "openrouter", "model": "m-1",
+        "items": raw_items})
+    sid = sm.get("id")
+    if sid:
+        st, got = req(f"/api/meals/{sid}")
+        check("calibration: saved totals equal the calibrated item sum",
+              abs(got.get("calories", 0) - sum(
+                  i.get("calories", 0) for i in (got.get("items") or [])))
+              <= 0.5, f"saved={got.get('calories')} items={got.get('items')}")
+        req(f"/api/meals/{sid}", "DELETE")
+
+# 5b2. provenance: POST_meals stores provider/model only when valid — hand-
+# typed values outside the registry never masquerade as a model estimate, and
+# the calibrator's gate can trust what it reads back.
+st, pm = req("/api/meals", "POST", {
+    "description": "hand typed pasta", "calories": 500, "source": "manual",
+    "provider": "evil-../../etc", "model": "x" * 200})
+pid = pm.get("id")
+if pid:
+    st, got = req(f"/api/meals/{pid}")
+    check("bogus provider rejected at save", got.get("provider") == "",
+          str(got.get("provider")))
+    check("model length clamped", len(got.get("model") or "") <= 60,
+          str(got.get("model"))[:70])
+    # and its first edit must NOT train the calibrator
+    st, u2 = req(f"/api/meals/{pid}", "PATCH", {"calories": 900})
+    check("hand-typed meal records no correction",
+          u2.get("corrections_recorded", 0) == 0,
+          str(u2.get("corrections_recorded")))
+    req(f"/api/meals/{pid}", "DELETE")
+
+# 5c. convergence: a correction on a CALIBRATED meal is measured against the
+# model's PRE-calibration prediction (raw_json), not the inflated saved value.
+# Without this the learner cancels itself out: every calibrated estimate that
+# gets accepted trains "no error", fading the multiplier toward 1.0.
+st, ce = req("/api/estimate-text", "POST",
+             {"text": "steamed broccoli and chicken"})
+raw_pred = ce.get("raw")
+cest = ce.get("estimate", {}) or {}
+calsum = cest.get("calories") or 0
+if raw_pred and calsum > 0:
+    st, cm = req("/api/meals", "POST", {
+        "description": "steamed broccoli and chicken", "calories": calsum,
+        "source": "photo", "provider": "openrouter", "model": "m-1",
+        "raw": raw_pred,
+        "items": cest.get("items") or []})
+    cid = cm.get("id")
+    if cid:
+        # User accepts the calibrated total exactly (edits other fields so a
+        # correction is recorded). The calories correction must compare to
+        # ~600 (the model), NOT ~780 (the calibrated saved value).
+        st, cu = req(f"/api/meals/{cid}", "PATCH",
+                     {"protein": 55, "carbs": 26, "fat": 19})
+        check("convergence: accepted calibration still records",
+              st == 200 and cu.get("corrections_recorded", 0) >= 1, str(cu)[:150])
+        st, ex = req("/api/export")
+        crows = [r for r in ex.get("corrections", [])
+                 if r.get("meal_id") == cid]
+        cal_row = next((r for r in crows if r.get("field") == "calories"),
+                       None)
+        check("convergence: calories correction exists on the calibrated meal",
+              cal_row is not None, str(crows)[:180])
+        if cal_row:
+            check("convergence: measured vs PRE-calibration model value, "
+                  "tagged pred_source=model",
+                  cal_row.get("pred_source") == "model"
+                  and abs(float(cal_row.get("predicted") or 0)
+                          - float(raw_pred.get("total_calories", 0))) <= 1.0,
+                  str(cal_row))
+        req(f"/api/meals/{cid}", "DELETE")
+
 # 5. accuracy summary now populated
 st, hist = req("/api/history?days=90")
 acc = hist.get("accuracy", {}).get("calories", {})
 check("accuracy tracks edits", acc.get("n", 0) >= 1, str(acc))
+
+# 5d. numeric edge cases: absurd numbers must be 400s, never a 500, and the
+# API never echoes internal exception detail back to the client.
+st, r = req("/api/estimate-text", "POST", {"text": "x" * 2100})
+check("over-long estimate text still bounded", st in (200, 400, 422, 502),
+      str(r)[:80])
+st, r = req("/api/meals", "POST", {
+    "description": "big number test", "calories": 10 ** 400, "source": "manual"})
+check("huge int calories -> 400, not 500", st == 400, f"{st} {str(r)[:80]}")
+st, r = req("/api/weight", "POST", {"value": 10 ** 400})
+check("huge int weight -> 400, not 500", st == 400, f"{st} {str(r)[:80]}")
+st, r = req("/api/settings", "PUT", {"age": 10 ** 400})
+check("huge int setting -> 400, not 500", st == 400, f"{st} {str(r)[:80]}")
+# A 500 (if one ever happens) must not leak exception internals.
+st, r = req("/api/meals/999999999", "PATCH", {"calories": 1})
+check("missing meal -> 404", st == 404, str(r)[:80])
 
 # 6. weights drive the adaptive loop
 # Two subtleties that made this check flap on reruns against a reused database:

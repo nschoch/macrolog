@@ -264,7 +264,7 @@ qwen = vision.OpenAICompatProvider({
 check("non-DeepSeek models keep their default reasoning behavior",
       not qwen.reasoning_effort, repr(qwen.reasoning_effort))
 local_qwen = vision.OpenAICompatProvider({
-    "kind": "custom", "base_url": "http://10.20.10.100:8082/v1",
+    "kind": "custom", "base_url": "http://llm.lan.test:8082/v1",
     "model": "qwen3.8-flash-next", "api_key": "test-key-x"}, "custom")
 captured = {}
 _orig_post = vision._post

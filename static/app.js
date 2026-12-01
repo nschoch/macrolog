@@ -24,6 +24,19 @@ let pendingPhoto = null;   // { temp_photo, dataUrl }
 // Server-side image references for the meal currently under review (temp upload
 // paths or saved-meal basenames), so "Rescan" can re-run the model unchanged.
 let reviewPhotos = [];
+// The model's PRE-calibration estimate payload for the meal under review
+// (the estimate response's `raw`, stored verbatim). Sent back on save so the
+// server can persist it as the calibrator's measurement baseline -- without
+// it, a correction would be measured against the calibrated numbers instead
+// of the model's own prediction, and the learner would cancel itself out.
+let reviewRaw = null;
+// Provenance of the estimate under review, sent back on save so the meal
+// records which provider/model produced it (the server validates provider
+// against the registry; an empty/unknown value means "hand-typed" and opts
+// out of correction training).
+let reviewProvider = '';
+let reviewModel = '';
+let reviewConfidence = null;
 // Which day the Today view is showing. '' = today (server default).
 // All writes (meals, weights) stamp this date while browsing a past day.
 let viewDate = '';   // '' = today, else YYYY-MM-DD being browsed
@@ -848,10 +861,56 @@ function renderCompEditor() {
   refreshTotals();
 }
 
-function openReview({ estimate, provider, model, calibrated, previewUrl, photoUrl,
-                      editingId, warning, photos, source, crosscheck, addTo }) {
-  const e = estimate || {};
+// Apply a learned bias multiplier to a whole estimate, exactly the way the
+// server's apply_calibration does: every component's macros AND the totals
+// scale, so the invariant meal.total == SUM(items) survives a save (the save
+// path re-sums items into the totals, and the server deliberately does the
+// same -- if only the totals were scaled, the calibrated number would be
+// discarded the moment a meal has components). Fiber scales too: it is a
+// subset of the scaled carbs, never added on top.
+function calibrateEstimate(estimate, calibrated) {
+  const m = calibrated && +calibrated.mult;
+  if (!estimate || !m || Math.abs(m - 1) < 0.02) return estimate;
+  const scale = (v) => {
+    const x = +v || 0;
+    return x > 0 ? +(x * m).toFixed(1) : v;
+  };
+  const out = { ...estimate };
+  if (Array.isArray(out.items)) {
+    out.items = out.items.map((it) => {
+      const row = { ...it };
+      for (const k of ['calories', 'protein', 'carbs', 'fat', 'fiber']) {
+        if (k in row) row[k] = scale(row[k]);
+      }
+      return row;
+    });
+  }
+  for (const k of ['calories', 'protein', 'carbs', 'fat']) {
+    if (k in out) out[k] = scale(out[k]);
+  }
+  return out;
+}
+
+function openReview({ estimate: estimateIn, provider, model, calibrated, previewUrl, photoUrl,
+                      editingId, warning, photos, source, crosscheck, addTo, raw }) {
+  // Estimates arrive with the calibrator's multiplier in `calibrated`; apply
+  // it to items AND totals here so every display value, the component editor,
+  // and the saved payload are calibrated and mutually consistent. (The server
+  // derives totals from the item sum, so calibrated totals alone would be
+  // undone by the sum of the un-calibrated items.)
+  const e = calibrateEstimate(estimateIn || {}, calibrated);
+  // `_raw` is internal transport (the model's untouched payload); it is not
+  // part of the estimate the user edits, and sending it back inside `items`
+  // would just get stripped server-side anyway.
+  if (e && e._raw) delete e._raw;
   reviewScope = addTo || null;
+  // Stash the model's own pre-calibration payload (estimate responses only;
+  // editing or re-logging a saved meal has none). saveReview sends it back.
+  reviewRaw = (!editingId && raw && typeof raw === 'object') ? raw : null;
+  reviewProvider = (!editingId && provider) ? String(provider) : '';
+  reviewModel = (!editingId && model) ? String(model).slice(0, 60) : '';
+  reviewConfidence = (!editingId && typeof e.confidence === 'number')
+    ? e.confidence : null;
   $('review-sheet').dataset.editing = editingId || '';
   // photo = camera/label shot, text = AI from a description, manual = typed or
   // re-logged from history (no model call).
@@ -1191,6 +1250,10 @@ async function saveReview({ addAnother = false } = {}) {
       time: $('r-time').value || (scope && scope.time) || undefined,
       source: $('review-sheet').dataset.source || 'photo',
     };
+    // New meals: carry the model's pre-calibration payload through to the
+    // server (stored as raw_json, the calibrator's measurement baseline).
+    // Editing never rewrites it -- PATCH reads it from the saved meal row.
+    if (!editingId && reviewRaw) payload.raw = reviewRaw;
     if (cleanComps.length) {
       payload.items = cleanComps;
       const t = sumComps();
@@ -1212,12 +1275,20 @@ async function saveReview({ addAnother = false } = {}) {
     const editingId = $('review-sheet').dataset.editing;
     let savedId = editingId ? Number(editingId) : null;
     try {
+      // Provenance travels WITH the meal on a new save (provider, model and
+      // the estimate's confidence). Without it, "correction recorded" toasts
+      // and the accuracy page lied: every saved meal looked hand-typed
+      // (empty provider), so the calibrator never saw its training signal.
+      // Editing does NOT resend provenance: PATCH takes it from the row.
       if (editingId) {
         await api(`meals/${editingId}`, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
       } else {
+        if (reviewProvider) payload.provider = reviewProvider;
+        if (reviewModel) payload.model = reviewModel;
+        if (reviewConfidence != null) payload.confidence = reviewConfidence;
         const res = await api('meals', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(Object.assign({}, payload,
