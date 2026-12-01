@@ -645,7 +645,7 @@ function openCopyGroupSheet(g) {
 
 $('btn-cancel-copy').addEventListener('click', closeSheets);
 $('copy-group-sheet').addEventListener('click', (e) => {
-  if (e.target.id === 'copy-group-sheet') closeSheets();
+  backdropTapCloses(e, 'copy-group-sheet', closeSheets);
 });
 // Typing or picking a date by hand must move the highlight too.
 $('copy-date').addEventListener('input', syncCopyQuick);
@@ -958,8 +958,15 @@ function openReview({ estimate: estimateIn, provider, model, calibrated, preview
   const img = $('review-img');
   // Prefer an explicit list (a rescan result), then saved-meal photos, then the
   // temp uploads from this session.
+  // `estimateIn`, never `estimate`: it is destructured to a renamed binding at
+  // the top of this function, so a bare `estimate` here was an uncaught
+  // ReferenceError that aborted the rest of openReview — the sheet never
+  // became visible and the click that opened it fell through to the backdrop
+  // handler behind it, which is why a Frequently-logged chip just closed the
+  // Add sheet and dropped back to the day view. `estimateIn` carries a saved
+  // meal's `photos` list on the edit path.
   reviewPhotos = (photos && photos.length) ? photos
-    : (estimate && estimate.photos && estimate.photos.length) ? estimate.photos
+    : (estimateIn && estimateIn.photos && estimateIn.photos.length) ? estimateIn.photos
     : (stagedForSave && stagedForSave.length) ? stagedForSave.slice()
     : (pendingPhoto ? [pendingPhoto] : []);
   if ($('btn-rescan')) $('btn-rescan').hidden = reviewPhotos.length === 0;
@@ -1165,8 +1172,32 @@ function closeSheets() {
   document.body.style.overflow = '';
 }
 
+// Backdrop tap-to-dismiss. The sheet's own `.sheet` panel is a child of the
+// backdrop and has no id, so `e.target.id === <backdrop id>` alone is not
+// enough: a click that lands inside the panel but whose handler REPLACED the
+// sheet mid-dispatch also reaches this bubble handler on its way up, by which
+// point `e.target` is an orphaned node that is no longer inside the backdrop —
+// and the `id` test then passes. That is how a tap on a Frequently-logged chip
+// closed the Add sheet and dropped straight back to the day view: the chip
+// handler hid the backdrop and opened the review sheet, then this stale check
+// closed everything. Hit-test the actual pointer position instead, so "was the
+// tap on the dim area?" is answered from geometry rather than a mutated tree.
+function backdropTapCloses(e, sheetId, closer) {
+  if (e.target.id !== sheetId) return false;
+  const sheet = $(sheetId).querySelector('.sheet');
+  if (sheet) {
+    const r = sheet.getBoundingClientRect();
+    if (e.clientX >= r.left && e.clientX <= r.right
+        && e.clientY >= r.top && e.clientY <= r.bottom) return false;
+  }
+  closer();
+  return true;
+}
+
 $('btn-cancel-review').addEventListener('click', closeSheets);
-$('review-sheet').addEventListener('click', (e) => { if (e.target.id === 'review-sheet') closeSheets(); });
+$('review-sheet').addEventListener('click', (e) => {
+  backdropTapCloses(e, 'review-sheet', closeSheets);
+});
 
 // The grab handle is a standard bottom-sheet affordance, so it must actually
 // work: drag down (past ~80px) or tap it to dismiss. Cancel buttons stay for
@@ -1244,6 +1275,14 @@ async function saveReview({ addAnother = false } = {}) {
       // _unit/_manual are view state; the server only stores real nutrition fields.
       .map(({ _unit, _manual, _status, ...rest }) => rest);
     const scope = reviewScope;
+    // Declared before first use: `editingId` is a `const` further down this
+    // function, so reading it above sits in the temporal dead zone and threw
+    // "Cannot access 'editingId' before initialization" on EVERY save — the
+    // Save button did nothing but show an error toast. (The service worker is
+    // network-first, so a deploy made this break the live app for all users at
+    // once; it is the same class of regression as the openReview one above,
+    // where a name that is only a destructured alias was used bare.)
+    const editingId = $('review-sheet').dataset.editing;
     const payload = {
       description: $('r-desc').value.trim(),
       date: $('r-date').value || (scope && scope.date) || viewDate || undefined,
@@ -1272,7 +1311,6 @@ async function saveReview({ addAnother = false } = {}) {
       toast('Add a description or at least one component', true); return;
     }
 
-    const editingId = $('review-sheet').dataset.editing;
     let savedId = editingId ? Number(editingId) : null;
     try {
       // Provenance travels WITH the meal on a new save (provider, model and
@@ -1330,7 +1368,9 @@ guardClick('btn-save-another', () => saveReview({ addAnother: true }));
 // -------------------------------------------------------------- manual entry
 // (Manual entry is opened from the Add-meal sheet's 'Manual' button.)
 $('btn-cancel-manual').addEventListener('click', closeSheets);
-$('manual-sheet').addEventListener('click', (e) => { if (e.target.id === 'manual-sheet') closeSheets(); });
+$('manual-sheet').addEventListener('click', (e) => {
+  backdropTapCloses(e, 'manual-sheet', closeSheets);
+});
 
 guardClick('btn-save-manual', async () => {
   const scope = addTarget;
@@ -1468,7 +1508,7 @@ $('btn-add-meal').addEventListener('click', () => openAddSheet());
 $('btn-add-meal-fab').addEventListener('click', () => openAddSheet());
 $('btn-cancel-add').addEventListener('click', () => { clearStaged(); closeSheets(); });
 $('add-sheet').addEventListener('click', (e) => {
-  if (e.target.id === 'add-sheet') { clearStaged(); closeSheets(); }
+  backdropTapCloses(e, 'add-sheet', () => { clearStaged(); closeSheets(); });
 });
 
 function stageFile(file) {
@@ -2000,7 +2040,7 @@ $('btn-health-guide').addEventListener('click', () => {
 });
 $('btn-health-guide-close').addEventListener('click', closeSheets);
 $('health-guide-sheet').addEventListener('click', (e) => {
-  if (e.target.id === 'health-guide-sheet') closeSheets();
+  backdropTapCloses(e, 'health-guide-sheet', closeSheets);
 });
 
 $('btn-health-copy-steps').addEventListener('click', async () => {
@@ -2300,7 +2340,7 @@ $('btn-add-provider')?.addEventListener('click', () => openProviderSheet(null, '
 $('btn-setup-openrouter')?.addEventListener('click', () => openProviderSheet(null, 'openrouter'));
 $('btn-prov-cancel')?.addEventListener('click', closeProviderSheet);
 $('provider-sheet')?.addEventListener('click', (e) => {
-  if (e.target.id === 'provider-sheet') closeProviderSheet();
+  backdropTapCloses(e, 'provider-sheet', closeProviderSheet);
 });
 
 $('prov-kind')?.addEventListener('change', () => {

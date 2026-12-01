@@ -37,6 +37,13 @@ jobs:
           python tests/photos_test.py
           python tests/auth_state_test.py
           python tests/icons_test.py
+      # The shipped client is un-bundled JS with no build step and no linter, so
+      # a ReferenceError in app.js reaches production and silently kills a UI
+      # flow (a tapped button that closes the sheet instead of saving). These
+      # checks resolve names with a real parser; actions/checkout gives us node
+      # on the runner, and the parser is vendored, so this needs no network.
+      - name: Client reference guards (app.js)
+        run: python tests/appjs_guard_test.py
       - name: API suite
         run: |
           export MACROLOG_DATA="$(mktemp -d)"

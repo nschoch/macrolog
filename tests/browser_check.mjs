@@ -193,6 +193,12 @@ try {
     }
   };
 
+  // Count errors raised between two calls: drain() is batched elsewhere, so a
+  // test that wants "did THIS interaction throw?" must drain first, act, then
+  // drain again. Without the pre-drain, an earlier section's error is charged
+  // to whichever check happens to run next.
+  const jsErrorCount = () => { drain(); return jsErrors.length; };
+
   await send('Page.navigate', { url: BASE });
   // Wait for the app to boot (window state populated by first refresh()).
   let booted = false;
@@ -1009,6 +1015,111 @@ try {
   check('quick-add review says it is re-logged',
         /Re-logged from your history/.test(qk.prov || ''), qk.prov);
   check('quick-added food keeps its 0 kcal', qk.itemKcal === 0, quick);
+
+  // ---- Frequently-logged chip: a REAL tap, not el.click() ----------------
+  // The regression this guards: openReview referenced a destructured-away
+  // variable and threw, and because the chip handler had already hidden the
+  // backdrop, the same click bubbled to the Add sheet's tap-outside handler
+  // (whose `e.target.id === 'add-sheet'` check passes once e.target is
+  // orphaned). Net effect on a phone: tapping a staple closed everything and
+  // dumped the user on the day view — no food added. el.click() cannot see
+  // either half, so this uses real CDP pointer input and asserts zero page
+  // exceptions for the tap.
+  const chipTap = await (async () => {
+    // Seed enough history for a chip to exist: the earlier quick-add section
+    // deletes the meal it created, and quick-foods is derived from meal_items,
+    // so the chip list can legitimately be empty by this point in the run.
+    await evalJson(`(async () => {
+      const post = (name) => fetch('/api/meals', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: name, calories: 0, protein: 0, carbs: 0,
+          fat: 0, source: 'manual', items: [{ name, grams: 5, calories: 0, protein: 0,
+            carbs: 0, fat: 0, fiber: 0 }] }) });
+      for (let i = 0; i < 2; i++) await post('Chip Probe Supplement');
+      return 1;
+    })()`);
+    await evalJson(`(() => { closeSheets(); openAddSheet(); return 1; })()`);
+    await sleep(900);
+    const box = await evalJson(`(() => {
+      const cs = [...document.querySelectorAll('#quick-chips .chip')];
+      const c = cs.find(x => /Chip Probe Supplement/.test(x.textContent))
+              || cs.find(x => /Creatine/.test(x.textContent)) || cs[0];
+      if (!c) return null;
+      const r = c.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
+               name: c.textContent, chips: cs.length };
+    })()`);
+    if (!box) return { ok: false, why: 'no chip rendered' };
+    const before = jsErrorCount();
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y,
+      button: 'left', clickCount: 1, buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y,
+      button: 'left', clickCount: 1, buttons: 0 });
+    await sleep(600);
+    const out = await evalJson(`JSON.stringify({
+      reviewOpen: !document.getElementById('review-sheet').hidden,
+      addOpen: !document.getElementById('add-sheet').hidden,
+      name: (compItems[0] || {}).name,
+      prov: document.getElementById('r-prov').textContent,
+      scrollable: !!document.getElementById('review-scroll'),
+      bodyLocked: document.body.style.overflow === 'hidden' })`);
+    return Object.assign(JSON.parse(out), { newErrors: jsErrorCount() - before, box });
+  })();
+  check('chip list is populated before the tap test', chipTap.box && chipTap.box.chips >= 1,
+        JSON.stringify(chipTap));
+  check('tapping a frequently-logged chip opens the review sheet',
+        chipTap.reviewOpen === true, JSON.stringify(chipTap));
+  check('tapping a chip does not throw (openReview completes)',
+        chipTap.newErrors === 0, `new page errors: ${chipTap.newErrors}`);
+  check('the review keeps the tapped food', typeof chipTap.name === 'string'
+        && chipTap.name.length > 0 && /Re-logged/.test(chipTap.prov || ''),
+        JSON.stringify(chipTap));
+  check('the Add sheet is closed after handing off to review',
+        chipTap.addOpen === false, JSON.stringify(chipTap));
+  await evalJson(`(async () => {
+    const st = await (await fetch('/api/state')).json();
+    for (const m of st.meals.filter(x => x.description === 'Chip Probe Supplement'))
+      await fetch('/api/meals/' + m.id, { method: 'DELETE' });
+    return 1;
+  })()`);
+  // A real tap inside the panel must never be read as "tap the dim area".
+  const dimTap = await (async () => {
+    await evalJson(`(() => { closeSheets(); openAddSheet(); return 1; })()`);
+    await sleep(500);
+    // Tap the dim strip above the sheet panel: must still dismiss.
+    const dim = await evalJson(`(() => {
+      const s = document.querySelector('#add-sheet .sheet').getBoundingClientRect();
+      return { x: Math.round(window.innerWidth / 2), y: Math.round(Math.min(20, s.top / 2)),
+               aboveSheet: Math.round(s.top) };
+    })()`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dim.x, y: dim.y });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: dim.x, y: dim.y,
+      button: 'left', clickCount: 1, buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: dim.x, y: dim.y,
+      button: 'left', clickCount: 1, buttons: 0 });
+    await sleep(400);
+    const closed = await evalJson(`document.getElementById('add-sheet').hidden`);
+    // Then confirm a tap on the panel itself does NOT dismiss.
+    await evalJson(`(() => { closeSheets(); openAddSheet(); return 1; })()`);
+    await sleep(400);
+    const inner = await evalJson(`(() => {
+      const r = document.getElementById('a-text').getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: inner.x, y: inner.y });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: inner.x, y: inner.y,
+      button: 'left', clickCount: 1, buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: inner.x, y: inner.y,
+      button: 'left', clickCount: 1, buttons: 0 });
+    await sleep(400);
+    const stayed = await evalJson(`!document.getElementById('add-sheet').hidden`);
+    await evalJson(`closeSheets(); 1`);
+    return JSON.stringify(Object.assign({ dim, closed }, { stayed }));
+  })();
+  const dt = JSON.parse(dimTap);
+  check('tapping the dim area above the sheet still closes it', dt.closed === true, dimTap);
+  check('tapping inside the sheet does not close it', dt.stayed === true, dimTap);
 
   // ---- Expanded food rows show a compact macro breakout ------------------
   // Tapping a food with components used to reveal only grams and calories.
