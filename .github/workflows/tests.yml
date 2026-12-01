@@ -35,6 +35,7 @@ jobs:
           python tests/jev_test.py
           python tests/schema_migrate_test.py
           python tests/photos_test.py
+          python tests/estimate_repair_test.py
           python tests/auth_state_test.py
           python tests/icons_test.py
       # The shipped client is un-bundled JS with no build step and no linter, so

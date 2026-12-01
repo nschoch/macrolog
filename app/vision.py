@@ -50,6 +50,7 @@ Rules:
 - All numbers are per-item absolute amounts for the WHOLE photographed portion, \
 not per 100g.
 - fiber is the portion of "carbs" that comes from fibre: report it as a NUMBER WITHIN the carb figure, never on top of it (carbs 30 and fiber 8 means 30 g total carbohydrate of which 8 g is fibre). Use 0 when unknown.
+- price carbs GROSS: calories must be consistent with 4 kcal per gram of TOTAL carbs (fibre included) + 4 per gram protein + 9 per gram fat. Do NOT subtract fibre before pricing. So 8 g carbs / 7 g fibre / 0 fat / 0 protein is ~35 kcal, never 10 -- a psyllium or glucomannan label really does read that way.
 - name: the generic food only -- no brand, weight, or cooking method (e.g. "greek yogurt", "steel cut oats"); detail: the specific product/brand and variant, including fat level (e.g. "Chobani nonfat plain"). Put the weight in grams, never in the name.
 - total_* must equal the sum of the item values.
 - confidence is 0.0-1.0: how sure you are given what is actually visible. Use \
@@ -85,6 +86,7 @@ Return ONLY a JSON object, no markdown fences, exactly this shape:
 Rules:
 - All numbers are per-item ABSOLUTE amounts for the WHOLE portion actually eaten, never per 100g and never per serving.
 - fiber is the portion of "carbs" that comes from fibre: report it as a NUMBER WITHIN the carb figure, never on top of it (carbs 30 and fiber 8 means 30 g total carbohydrate of which 8 g is fibre). Use 0 when unknown.
+- price carbs GROSS: calories must be consistent with 4 kcal per gram of TOTAL carbs (fibre included) + 4 per gram protein + 9 per gram fat. Do NOT subtract fibre before pricing. So 8 g carbs / 7 g fibre / 0 fat / 0 protein is ~35 kcal, never 10 -- a psyllium or glucomannan label really does read that way.
 - name: the generic food only -- no brand, weight, or cooking method (e.g. "greek yogurt", "steel cut oats"); detail: the specific product/brand and variant, including fat level (e.g. "Chobani nonfat plain"). Put the weight in grams, never in the name.
 - total_* must equal the sum of the item values.
 - confidence is 0.0-1.0. Use HIGH confidence when a Nutrition Facts label or an explicit stated amount pins the numbers; use LOW confidence when the plate is crowded, food is mixed/unidentifiable, or portion depth is ambiguous.
@@ -117,6 +119,7 @@ Return ONLY a JSON object, no markdown fences, exactly this shape:
 
 Rules:
 - fiber is the portion of "carbs" that comes from fibre: report it as a NUMBER WITHIN the carb figure, never on top of it (carbs 30 and fiber 8 means 30 g total carbohydrate of which 8 g is fibre). Use 0 when unknown.
+- price carbs GROSS: calories must be consistent with 4 kcal per gram of TOTAL carbs (fibre included) + 4 per gram protein + 9 per gram fat. Do NOT subtract fibre before pricing. So 8 g carbs / 7 g fibre / 0 fat / 0 protein is ~35 kcal, never 10 -- a psyllium or glucomannan label really does read that way.
 - name: the generic food only -- no brand, weight, or cooking method (e.g. "greek yogurt", "steel cut oats"); detail: the specific product/brand and variant, including fat level (e.g. "Chobani nonfat plain"). Put the weight in grams, never in the name.
 - total_* must equal the sum of the item values.
 - confidence 0.0-1.0: high when amounts and foods are explicit; low when you \

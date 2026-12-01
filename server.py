@@ -1860,7 +1860,73 @@ def _genericize_estimate(meal: dict) -> dict:
             item["detail"] = derived
         else:
             item["detail"] = detail
+        _repair_estimate_calories(item)
     return meal
+
+
+# The calorie floor implied by macros is 4 kcal per gram of TOTAL carbohydrate
+# (fibre included), plus 4/g protein and 9/g fat. Gross pricing is not an
+# assumption invented here: a psyllium husk label states 35 kcal on 8 g carbs
+# with 0 fat and 0 protein, which is exactly 4 x 8, and the app's own UI treats
+# fibre as a subset of carbs ("Fiber of carbs", and the clamp keeping
+# fiber <= carbs).
+CAL_PER_G_CARB = 4.0
+CAL_PER_G_PROTEIN = 4.0
+CAL_PER_G_FAT = 9.0
+
+
+def _repair_estimate_calories(item: dict) -> None:
+    """Raise estimate calories that are impossible for the item's own macros.
+
+    Observed failure: a psyllium husk scan came back as 10 kcal with 8.6 g carbs
+    and 8.6 g fibre. The model set fibre equal to total carbohydrate and then
+    priced the carbohydrate as if it were all fibre, i.e. free -- the label says
+    35 kcal per serving. Prompts were tightened, but a prompt is a request and
+    this is arithmetic, so it is enforced here too.
+
+    This matters more than a single wrong number: the reviewed value becomes the
+    quick-log chip template, and every later one-tap re-log replays it verbatim
+    without consulting a model at all. One bad estimate therefore poisons the
+    food permanently -- 19 psyllium entries were all copies of the first.
+
+    Only the calorie figure is raised, never a macro lowered, and only inside a
+    deliberately narrow window so this cannot quietly rewrite plausible numbers:
+    the item must carry a meaningful amount of carbohydrate, sit below 60% of its
+    own floor, and be at least 20 kcal short. Those bounds were tuned against 530
+    already-logged items, where they match the 19 psyllium rows and no other
+    food. Genuinely zero-calorie fibre stays untouched because it does not clear
+    the floor: sunfiber is legitimately ~0 kcal/g and must never be inflated into
+    existence. A user who disagrees can edit the field; the review sheet also
+    shows the same arithmetic (see r-kcal-check).
+
+    Values are returned as the same numeric type they came in as. Estimates
+    arriving over HTTP are already coerced by _sanitize_items before storage;
+    this runs on provider output, so a non-numeric or negative figure is left
+    exactly as it is rather than silently normalised -- the estimate path has
+    its own validation, and quietly rewriting types here would hide upstream
+    breakage instead of surfacing it.
+    """
+    try:
+        carbs = float(item.get("carbs") or 0)
+        protein = float(item.get("protein") or 0)
+        fat = float(item.get("fat") or 0)
+        raw_cal = item.get("calories")
+        calories = float(raw_cal or 0)
+    except (TypeError, ValueError):
+        return
+    if not all(v == v and v >= 0 for v in (carbs, protein, fat, calories)):  # NaN/negative
+        return
+    floor = (CAL_PER_G_CARB * carbs + CAL_PER_G_PROTEIN * protein
+             + CAL_PER_G_FAT * fat)
+    if floor < 30 or calories >= floor * 0.6 or floor - calories < 20:
+        return
+    repaired = round(floor, 1)
+    # Keep an integer-looking input integer-typed so the estimate that comes
+    # back over JSON does not change shape (10 -> 34, not 10 -> 34.0).
+    if isinstance(raw_cal, int) or (isinstance(raw_cal, str)
+                                    and re.fullmatch(r"[+-]?\d+", raw_cal.strip())):
+        repaired = int(round(repaired))
+    item["calories"] = repaired
 
 
 # ------------------------------------------------------------ input checks
