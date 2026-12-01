@@ -1873,6 +1873,9 @@ function renderSettings() {
   $('s-fatpct').value = s.fat_calorie_pct ?? 0.25;
   renderTargetField();
   $('s-calibrate').checked = s.calibrate_estimates !== false;
+  // The Jev opt-in only matters when the operator enabled the capability.
+  $('s-jev-wrap').hidden = !s.jev_available;
+  $('s-jev').checked = s.jev_crosscheck === true;
   if ($('s-photo-retention')) {
     $('s-photo-retention').value = String(s.photo_retention_months ?? 12);
   }
@@ -2417,6 +2420,7 @@ $('btn-save').addEventListener('click', async () => {
     fat_calorie_pct: Number($('s-fatpct').value),
     auto_adapt: $('s-autoadapt').checked,
     calibrate_estimates: $('s-calibrate').checked,
+    jev_crosscheck: $('s-jev').checked === true,
     time_format: $('s-timefmt') ? $('s-timefmt').value : undefined,
     meal_gap_minutes: gap,
     photo_retention_months: Number($('s-photo-retention').value),

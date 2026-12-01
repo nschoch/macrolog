@@ -264,9 +264,10 @@ re-apply ownership (`chown -R macrolog:macrolog data && chmod 700 data`).
 Photos stay on your machine; only the image bytes go to whichever provider you
 configure. Operator `.env` keys are only ever sent to that provider's default
 endpoint, never to a custom base URL. The one optional exception is the Jev
-cross-check: if the operator sets `JEV_API_KEY`, the first photo of each photo
-estimate is also sent to api.typesafe.ai for a plausibility check. Nothing else
-leaves your network. See
+cross-check: if the operator sets `JEV_API_KEY`, each user may additionally opt
+in (Settings) to have the first photo of their estimates sent to
+api.typesafe.ai for a plausibility check — **opt-in, off by default**; nothing
+leaves your network unless you turn it on. See
 [SECURITY.md](SECURITY.md) for private vulnerability reporting and deployment
 hardening.
 

@@ -105,6 +105,11 @@ DEFAULT_SETTINGS = {
     "starting_weight_kg": None,
     "auto_adapt": True,
     "calibrate_estimates": True,
+    # The operator-level JEV_API_KEY enables the capability; this per-user
+    # flag decides whether YOUR photos also go to api.typesafe.ai for the
+    # plausibility cross-check. Opt-in: nobody's photos leave the network
+    # through the shared key without their explicit consent.
+    "jev_crosscheck": False,
     "time_format": "12h",            # 12h | 24h (display only; storage is epochs)
     "meal_gap_minutes": 30,          # foods logged within this gap share a group
     # Meal photos are files, not DB blobs. 0 keeps them forever; otherwise the
@@ -181,7 +186,7 @@ USER_SETTING_KEYS = {"units", "sex", "age", "height_cm", "activity_factor",
                      "calorie_target", "calorie_target_locked",
                      "target_adjusted_on", "health_token_hash",
                      "health_token_created_at", "start_date", "starting_weight_kg",
-                     "auto_adapt", "calibrate_estimates", "_profile_set",
+                     "auto_adapt", "calibrate_estimates", "jev_crosscheck", "_profile_set",
                      "meal_gap_minutes", "time_format", "providers",
                      "photo_retention_months"}
 
@@ -309,7 +314,8 @@ def _clean_numeric_settings(personal: dict) -> None:
             continue
         x = _num(v, key, float("inf"), lo=float("-inf"))
         personal[key] = min(hi, max(lo, x))
-    for key in ("calorie_target_locked", "auto_adapt", "calibrate_estimates"):
+    for key in ("calorie_target_locked", "auto_adapt", "calibrate_estimates",
+                "jev_crosscheck"):
         if key in personal and not isinstance(personal[key], bool):
             raise ValueError(f"{key} must be true or false")
     for key, allowed in (("units", ("metric", "imperial")), ("sex", ("male", "female")),
@@ -561,7 +567,7 @@ class Api:
         # well-calibrated judge of whether this total is plausible for the
         # photo. Adds ~150 ms and fails open.
         try:
-            if images:
+            if images and s.get("jev_crosscheck"):
                 out["crosscheck"] = JEVC.crosscheck(
                     images, meal.get("calories") or 0, meal.get("description") or "")
         except Exception:                             # noqa: BLE001
@@ -605,7 +611,7 @@ class Api:
                "raw": meal.get("_raw"),
                "calibrated": meal.get("calibration"), "photos": names}
         try:
-            if paths:
+            if paths and cur.get("jev_crosscheck"):
                 out["crosscheck"] = JEVC.crosscheck(
                     paths, meal.get("calories") or 0, meal.get("description") or "")
         except Exception:                             # noqa: BLE001
@@ -1511,6 +1517,9 @@ def _public_settings(s: dict) -> dict:
         _public_provider(p, shared_by=p.get("shared_by"), editable=False)
         for p in s.get("shared_providers", []) if isinstance(p, dict)
     ]
+    # The Jev plausibility cross-check only exists when the operator set a
+    # key; the UI shows the opt-in toggle solely when it can do something.
+    out["jev_available"] = JEVC.available()
     return out
 
 

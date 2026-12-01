@@ -197,6 +197,25 @@ if cal:
               <= 0.5, f"saved={got.get('calories')} items={got.get('items')}")
         req(f"/api/meals/{sid}", "DELETE")
 
+# 5a. Jev plausibility cross-check is per-user opt-in (off by default):
+# setting the flag round-trips, a non-bool is refused, and the state payload
+# tells the UI whether the capability exists at all (operator key).
+st, resp = req("/api/settings")
+se = resp.get("settings", resp)
+check("jev_crosscheck defaults to off", se.get("jev_crosscheck") is False,
+      str(se.get("jev_crosscheck")))
+check("jev_available is a bool in settings payload",
+      isinstance(se.get("jev_available"), bool), str(se.get("jev_available")))
+st, r = req("/api/settings", "PUT", {"jev_crosscheck": True})
+check("jev_crosscheck opt-in accepted", st == 200, str(r)[:80])
+st, resp2 = req("/api/settings")
+se2 = resp2.get("settings", resp2)
+check("jev_crosscheck persists", se2.get("jev_crosscheck") is True,
+      str(se2.get("jev_crosscheck")))
+st, r = req("/api/settings", "PUT", {"jev_crosscheck": "yes"})
+check("jev_crosscheck must be boolean", st == 400, str(r)[:80])
+req("/api/settings", "PUT", {"jev_crosscheck": False})
+
 # 5b2. provenance: POST_meals stores provider/model only when valid — hand-
 # typed values outside the registry never masquerade as a model estimate, and
 # the calibrator's gate can trust what it reads back.
