@@ -16,6 +16,7 @@ sys.path.insert(0, ROOT)
 from app.adaptive import (weight_trend, adapt_targets, bmr_from_formula,
                           food_group, record_correction, apply_calibration,
                           calibration_multipliers, prediction_from_raw,
+                          accuracy_summary,
                           CALORIE_TOLERANCE_KCAL)  # noqa: E402
 from app.database import Database  # noqa: E402
 
@@ -149,14 +150,18 @@ def run_group():
         # c) a real model estimate records its FIRST edit
         m = add_meal_row(db, provider="openrouter")
         n = record_correction(db, m, old_row(500, "openrouter"),
-                              {"calories": 650}, ts0)
+                              {"calories": 650}, ts0,
+                              prediction={"calories": 500.0, "protein": 40.0,
+                                          "carbs": 60.0, "fat": 15.0})
         check("model estimate records first correction",
               n == 1 and n_rows(db, m) == 1, str(n))
 
         # d) second edit of the same meal must NOT train against the first
         #    edit's value (the 100->150->225 multiplier-inflation loop)
         n = record_correction(db, m, old_row(650, "openrouter"),
-                              {"calories": 800}, ts0)
+                              {"calories": 800}, ts0,
+                              prediction={"calories": 500.0, "protein": 40.0,
+                                          "carbs": 60.0, "fat": 15.0})
         check("second edit records no correction",
               n == 0 and n_rows(db, m) == 1, str(n))
 
@@ -173,7 +178,9 @@ def run_group():
         for _ in range(3):
             m = add_meal_row(db, provider="openrouter")
             record_correction(db, m, old_row(500, "openrouter"),
-                              {"calories": 600}, ts0)
+                              {"calories": 600}, ts0,
+                              prediction={"calories": 500.0, "protein": 40.0,
+                                          "carbs": 60.0, "fat": 15.0})
         mult = calibration_multipliers(db, "calories", min_samples=3, owner=OWNER)
         check("multipliers learn from gated corrections",
               mult.get("protein_plain", 1.0) > 1.0, str(mult))
@@ -285,16 +292,61 @@ def run_group():
                            carbs=90, fat=15, confidence=0.8, photo_path=None,
                            source="photo", provider="openrouter",
                            model="m", raw_json="{}", owner=OWNER)
-        record_correction(db, mid2,
-                          {"calories": 600, "protein": 30, "carbs": 90,
-                           "fat": 15, "provider": "openrouter"},
-                          {"calories": 700, "protein": 35, "carbs": 95,
-                           "fat": 18}, 123)
+        n2 = record_correction(db, mid2,
+                               {"calories": 600, "protein": 30, "carbs": 90,
+                                "fat": 15, "provider": "openrouter"},
+                               {"calories": 700, "protein": 35, "carbs": 95,
+                                "fat": 18}, 123)
         row2 = db.one("SELECT predicted, pred_source FROM estimates "
                       "WHERE meal_id=? AND field='calories'", (mid2,))
-        check("fallback records saved value tagged saved_estimate",
-              abs(row2["predicted"] - 600.0) < 0.01
-              and row2["pred_source"] == "saved_estimate", str(dict(row2)))
+        # No raw estimate means no model number to compare against. The old
+        # behaviour recorded the user's previous value as if the model had
+        # predicted it, which trained the loop on the user's edit history; 187
+        # production rows were 100% that, with 30 of 53 calorie corrections over
+        # 25% off. Recording nothing is the correct outcome.
+        check("no prediction => nothing recorded (no fake model baseline)",
+              n2 == 0 and row2 is None, f"n={n2} row={dict(row2) if row2 else None}")
+        check("and it is not tagged saved_estimate",
+              row2 is None or row2["pred_source"] != "saved_estimate")
+        # An empty/zero prediction is treated as missing, not as "model said 0".
+        mid3 = db.add_meal(date="2026-06-03", ts=1000000, kind="lunch",
+                           description="soup", calories=300, protein=10,
+                           carbs=40, fat=8, confidence=0.8, photo_path=None,
+                           source="photo", provider="openrouter", model="m",
+                           raw_json="{}", owner=OWNER)
+        n3 = record_correction(db, mid3,
+                               {"calories": 300, "provider": "openrouter"},
+                               {"calories": 400}, 124,
+                               prediction=prediction_from_raw({"items": []}))
+        check("an unusable prediction (all zeros) records nothing either",
+              n3 == 0, f"n={n3}")
+        # Legacy saved_estimate rows must not move the multipliers: that is what
+        # was silently scaling live estimates ("other" had drifted to 1.197).
+        legacy_db = Database(os.path.join(work, "legacy.db"))
+        lm = legacy_db.add_meal(date="2026-06-04", ts=1000000, kind="snack",
+                                description="protein shake", calories=300,
+                                protein=30, carbs=20, fat=5, confidence=0.8,
+                                photo_path=None, source="photo",
+                                provider="openrouter", model="m",
+                                raw_json="{}", owner=OWNER)
+        legacy_db.execute(
+            "INSERT INTO estimates(meal_id,field,predicted,actual,abs_error,"
+            "rel_error,logged_at,pred_source) VALUES(?,?,?,?,?,?,?,?)",
+            (lm, "calories", 300.0, 600.0, 300.0, 1.0, 125, "saved_estimate"))
+        legacy_db.execute(
+            "INSERT INTO estimates(meal_id,field,predicted,actual,abs_error,"
+            "rel_error,logged_at,pred_source) VALUES(?,?,?,?,?,?,?,?)",
+            (lm, "calories", 300.0, 306.0, 6.0, 0.02, 126, "model"))
+        mult = calibration_multipliers(legacy_db, "calories", min_samples=1,
+                                       owner=OWNER)
+        grp = food_group("protein shake snack")
+        check("legacy saved_estimate rows are excluded from multipliers",
+              abs(mult.get(grp, 1.0) - 1.02) < 0.05,
+              f"group {grp} -> {mult.get(grp)} (2.0 would mean poison is in use)")
+        acc = accuracy_summary(legacy_db, owner=OWNER)["calories"]
+        check("accuracy badge ignores saved_estimate rows too",
+              acc["n"] == 1 and abs(acc["mape"] - 2.0) < 0.6, str(acc))
+        legacy_db.close()
     finally:
         db.close()
         shutil.rmtree(work, ignore_errors=True)

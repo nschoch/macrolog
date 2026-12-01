@@ -429,11 +429,19 @@ def adapt_targets(db, settings: dict, today=None, owner: str = "default",
 # ------------------------------------------------- estimate calibration
 def calibration_multipliers(db, field: str = "calories", min_samples: int = 3,
                             owner: str = "default") -> dict:
-    """Per-food-group ratio of actual/predicted, shrunk toward 1.0."""
+    """Per-food-group ratio of actual/predicted, shrunk toward 1.0.
+
+    Only `pred_source='model'` rows count. Rows tagged `saved_estimate` came
+    from the old fallback that measured a user's edit against their own previous
+    value (see record_correction), so they encode the user's editing habits, not
+    model error -- including them scales every estimate by a number that looks
+    learned but was never measured. Excluding rather than deleting keeps the
+    history intact and the change reversible.
+    """
     rows = db.query(
         "SELECT m.description, m.kind, e.predicted, e.actual "
         "FROM estimates e JOIN meals m ON m.id = e.meal_id "
-        "WHERE e.field = ? AND m.owner = ?",
+        "WHERE e.field = ? AND m.owner = ? AND e.pred_source = 'model'",
         (field, owner))
     buckets = {}
     for r in rows:
@@ -467,6 +475,9 @@ def calibration_multipliers(db, field: str = "calories", min_samples: int = 3,
 # record_correction prefers the pre-calibration prediction; multipliers fall
 # back to saved_estimate rows so history learned before this fix is not lost.
 PRED_SOURCE_MODEL = "model"
+# No longer written: measuring an edit against the user's own previous value is
+# their editing habits, not model error (see record_correction). Kept because the
+# value still appears in historical rows, and the queries filter on it.
 PRED_SOURCE_SAVED = "saved_estimate"
 
 
@@ -522,18 +533,35 @@ def record_correction(db, meal_id: int, old: dict, new: dict, ts_now: int,
     write-once marker that enforces first-edit-only.
 
     `prediction` carries the model's PRE-calibration numbers (the server
-    derives it from the saved raw estimate). Without it we fall back to the
-    saved-as-logged values and tag the row `saved_estimate`; those rows still
-    train the loop, but are distinguishable from true model-error rows.
+    derives it from the saved raw estimate). When it is missing, nothing is
+    recorded.
+
+    That replaced an earlier fallback to the saved-as-logged values, tagged
+    `saved_estimate`, which trained the loop. It should not have: with no raw
+    estimate there is no model number to compare against, so the comparison is
+    against `old` -- whatever the user last saved -- and measuring a later edit
+    against an earlier edit is precisely the "100->150->225 inflates the
+    multiplier" failure this function's own docstring warns about. The fallback
+    also fed itself, because a calibrated estimate gets saved and becomes the
+    next baseline, so the error compounds each cycle.
+
+    It ran unattended for weeks and produced 187 rows of which 100% were
+    `saved_estimate` -- the entire calibration signal was the user's own edit
+    history labelled as model accuracy, with 30 of 53 calorie corrections more
+    than 25% off, and shrinkage `n/(n+5)` still extending ~55% trust to it.
+    Silently skipping is the correct behaviour: the loop goes quiet until there
+    is a real model number to learn from, rather than learning the wrong thing.
     """
     if str(old.get("provider") or "").strip().lower() in ("", "stub"):
         return 0
     if db.one("SELECT 1 FROM estimates WHERE meal_id=? LIMIT 1", (meal_id,)):
         return 0
-    pred_src = PRED_SOURCE_MODEL if prediction else PRED_SOURCE_SAVED
+    if not prediction:
+        return 0
+    pred_src = PRED_SOURCE_MODEL
     rows = []
     for field in ("calories", "protein", "carbs", "fat"):
-        base = prediction if prediction else old
+        base = prediction
         try:
             pred = float(base.get(field) or 0)
             act = float(new.get(field) or 0)
@@ -620,13 +648,21 @@ def apply_calibration(meal: dict, multipliers: dict):
 
 
 def accuracy_summary(db, owner: str = "default") -> dict:
-    """How good is the estimator, per field? Drives the UI trust badge."""
+    """How good is the estimator, per field? Drives the UI trust badge.
+
+    Model rows only, for the same reason calibration_multipliers excludes them:
+    a `saved_estimate` row compares the user's edit to their own previous value,
+    so counting it would show a "35% estimator error" badge that describes how
+    the user types rather than how the model performs. The badge is where a wrong
+    number is most likely to be believed, so it reports nothing rather than that.
+    """
     out = {}
     for field in ("calories", "protein", "carbs", "fat"):
         rows = db.query(
             "SELECT e.rel_error AS rel, (e.actual-e.predicted)/e.predicted AS s "
             "FROM estimates e JOIN meals m ON m.id=e.meal_id "
             "WHERE e.field=? AND e.predicted>0 AND m.owner=? "
+            "AND e.pred_source = 'model' "
             "ORDER BY e.logged_at DESC LIMIT 50",
             (field, owner))
         errs = [r["rel"] for r in rows]

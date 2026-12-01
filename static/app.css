@@ -342,6 +342,29 @@ canvas { width: 100%; display: block; }
 .grid4 { display: grid; grid-template-columns: repeat(4,1fr); gap: 8px; }
 label { display: block; font-size: 12px; color: var(--muted); }
 label.fld { margin-bottom: 10px; }
+/* Date and time were left out of the shared input rule below, so in the review
+   sheet they rendered as bare native controls: measured 114x23 with a 12px font
+   against a 44px / 15px description field, sitting in a 279px grid cell that
+   left 165px empty. Same at 1440px and at 390px -- not a wide-screen problem,
+   just unstyled. Matching padding and font makes the row read as one form, and
+   width:100% fills the cell. The calendar/clock glyph is coloured to the theme
+   because WebKit renders it in the platform colour otherwise. */
+input[type=date], input[type=time] {
+  width: 100%; margin-top: 5px; padding: 10px 11px;
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 10px; color: var(--text); font-size: 15px;
+  font-family: inherit;
+  -webkit-appearance: none; appearance: none;
+}
+input[type=date]::-webkit-calendar-picker-indicator,
+input[type=time]::-webkit-calendar-picker-indicator {
+  filter: invert(72%) sepia(9%) saturate(230%) hue-rotate(175deg)
+          brightness(92%) contrast(84%);
+  cursor: pointer;
+}
+input[type=date]:focus, input[type=time]:focus {
+  outline: none; border-color: var(--accent-dim);
+}
 input[type=number], input[type=text], input[type=password], select {
   width: 100%; margin-top: 5px; padding: 10px 11px;
   background: var(--panel-2); border: 1px solid var(--line);

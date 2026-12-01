@@ -38,7 +38,7 @@ SCANNER_TESTS = ROOT / "tests" / "scope_scan_test.mjs"
 
 # The shell cache must move past the version that shipped the add-food
 # regression, and past whatever is recorded here whenever the shell changes.
-MIN_SHELL_VERSION = 39
+MIN_SHELL_VERSION = 40
 
 PASS, FAIL = [], []
 

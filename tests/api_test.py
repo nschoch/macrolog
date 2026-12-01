@@ -155,6 +155,14 @@ for i in range(3):
         "description": "steamed broccoli and chicken", "calories": 400,
         "protein": 40, "carbs": 20, "fat": 15, "source": "photo",
         "provider": "openrouter", "model": "m-1",
+        # raw is the model's pre-calibration prediction. record_correction only
+        # trains when it is present: without it there is no model number to
+        # compare the edit against, and falling back to the saved value measures
+        # the user's own edit history as if it were model error.
+        "raw": {"total_calories": 400, "total_protein": 40, "total_carbs": 20,
+                "total_fat": 15,
+                "items": [{"name": "Chicken breast", "calories": 300},
+                          {"name": "Broccoli", "calories": 100}]},
         "items": [{"name": "Chicken breast", "calories": 300, "protein": 40,
                    "carbs": 0, "fat": 12},
                   {"name": "Broccoli", "calories": 100, "protein": 8,

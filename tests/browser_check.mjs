@@ -639,6 +639,41 @@ try {
         pinned.anotherVisibleAtEnd === true && pinned.anotherSettledAboveBar === true
         && pinned.anotherSettledAtEnd === true, JSON.stringify(pinned));
 
+  // ---- Date/Time fields are styled like the rest of the form --------------
+  // They were omitted from the shared input rule, so the review sheet showed
+  // bare native controls (measured 114x23 at 12px font) beside a 44px/15px
+  // description field, inside a 279px grid cell with 165px of empty space.
+  // The suite runs at one viewport (430x900); these assertions are all
+  // relative -- height vs the description field, width vs its own grid cell --
+  // so they hold at any width and specifically fail the fixed native width.
+  const dtStyled = await evalJson(`(async () => {
+    closeSheets();
+    openReview({ estimate: { description: 'Styled date check', calories: 620,
+      protein: 45, carbs: 70, fat: 18, fiber: 9,
+      items: [{ name: 'Chicken', grams: 200, calories: 330, protein: 40,
+                carbs: 0, fat: 15, fiber: 0 }] }, source: 'photo' });
+    await new Promise((r) => setTimeout(r, 400));
+    const g = (id) => {
+      const el = document.getElementById(id);
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height),
+               fs: parseFloat(getComputedStyle(el).fontSize) };
+    };
+    const cell = document.getElementById('r-date').closest('.fld')
+                   .getBoundingClientRect();
+    return { desc: g('r-desc'), date: g('r-date'), time: g('r-time'),
+             cellW: Math.round(cell.width) };
+  })()`);
+  check('review date field matches the other inputs in height',
+        Math.abs(dtStyled.date.h - dtStyled.desc.h) <= 4,
+        `date h=${dtStyled.date.h} vs desc h=${dtStyled.desc.h}`);
+  check('review date/time fields use the form font size',
+        dtStyled.date.fs >= 14 && dtStyled.time.fs >= 14,
+        `date ${dtStyled.date.fs}px, time ${dtStyled.time.fs}px`);
+  check('review date/time fill their grid cell (not a fixed native width)',
+        dtStyled.date.w >= dtStyled.cellW - 2 && dtStyled.time.w >= dtStyled.cellW - 2,
+        `date w=${dtStyled.date.w}, time w=${dtStyled.time.w}, cell ${dtStyled.cellW}`);
+
   // ---- Calorie/macro sanity hint ----------------------------------------
   // The app treats fiber as a subset of carbs, so the macros on screen imply a
   // calorie floor of 4*carbs + 4*protein + 9*fat. A psyllium husk estimate was
