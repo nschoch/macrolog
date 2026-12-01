@@ -3,8 +3,7 @@
 
 Needs Pillow (the bundled DSH python has it; the system python may not):
 
-  <a python3 with Pillow installed> \ \
-      tools/make_label_fixtures.py /tmp/labelfix
+  <a python3 with Pillow installed> tools/make_label_fixtures.py /tmp/labelfix
 
 The panels are synthetic, so they only prove the pipeline reads a label, scales
 by servings and keeps the JSON contract. For real accuracy, photograph the

@@ -54,7 +54,7 @@ The two feedback loops live in [`app/adaptive.py`](app/adaptive.py):
 
 ## Quick start
 
-Requires Python 3.9+. No pip installs needed to run (Pillow is optional).
+Requires Python 3.10+. No pip installs needed to run (Pillow is optional).
 
 ```bash
 git clone https://github.com/nschoch/macrolog && cd macrolog
