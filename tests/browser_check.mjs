@@ -568,11 +568,53 @@ try {
       saveInBody: body.contains(document.getElementById('btn-save-review')),
       saveIsPinned: getComputedStyle(document.querySelector('#review-sheet .sheet')).overflow === 'hidden',
     };
+    // "Save & add another food" lives INSIDE the scroll area, so the pinned
+    // footer above does not help it. It is position:sticky to the bottom of the
+    // scroller: reachable without scrolling, and it settles into its natural
+    // slot at the end of the list once you scroll there. Measured before the
+    // fix: with a single-item meal the button sat at y=736 in a 496px window.
+    const another = document.getElementById('btn-save-another');
+    const a0 = another.getBoundingClientRect();
+    out.anotherSticky = getComputedStyle(another).position === 'sticky';
+    out.anotherVisibleOnOpen = a0.top >= 0 && a0.bottom <= window.innerHeight + 1;
+    out.anotherClearsBar = a0.bottom <= r0.top + 1;
     body.scrollTop = body.scrollHeight;
     await wait(80);
     const r1 = bar.getBoundingClientRect();
     out.barHeldWhileScrolling = Math.abs(r1.top - r0.top) <= 1;
     out.scrolledToEnd = body.scrollTop > 0;
+    const a1 = another.getBoundingClientRect();
+    out.anotherVisibleAtEnd = a1.top >= 0 && a1.bottom <= window.innerHeight + 1;
+    out.anotherSettledAboveBar = a1.bottom <= r1.top + 2;
+    // Does the button still float over the list, or has it settled into its own
+    // slot? Screen position cannot say: while stuck it sits at a fixed y, and
+    // once settled at the bottom of the list it lands at nearly the same y, so
+    // "is it visible / above the footer" passes in both states. Nor can offset
+    // inside the scrolled content: while sticky, offsetTop - scrollTop holds a
+    // constant (measured 601 at 0%, 25%, 50%, 90% and 100% scroll), so it does
+    // not change as the button settles. What does change is the gap to the last
+    // card: while floating the button overlaps the content by roughly a whole
+    // viewport (measured -3234px at scroll 0), and once settled it rests below
+    // the final card with a small gap (measured -85px, the negative being the
+    // scroller's own bottom padding). So: overlapping = floating, not =
+    // settled. Both directions are asserted, so a plain non-sticky button and
+    // a stuck-forever one each fail exactly one of them.
+    const lastCardBottom = () => {
+      let bottom = -Infinity;
+      for (const el of body.querySelectorAll('.item-row')) {
+        const r = el.getBoundingClientRect();
+        if (r.bottom > bottom) bottom = r.bottom;
+      }
+      return bottom;
+    };
+    const floatsOverList = () =>
+      another.getBoundingClientRect().top < lastCardBottom() - 4;
+    body.scrollTop = Math.round(body.scrollHeight / 2);
+    await wait(120);
+    out.anotherFloatsMidList = floatsOverList();
+    body.scrollTop = body.scrollHeight;
+    await wait(120);
+    out.anotherSettledAtEnd = !floatsOverList();
     document.getElementById('btn-cancel-review').click();
     out.closed = document.getElementById('review-sheet').hidden;
     return out;
@@ -584,6 +626,18 @@ try {
   check('save bar stays put while the review body scrolls',
         pinned.barHeldWhileScrolling === true && pinned.scrolledToEnd === true, JSON.stringify(pinned));
   check('cancelling the long review closes it', pinned.closed === true, JSON.stringify(pinned));
+  // "Save & add another food" is the one action the pinned footer does NOT
+  // cover, because it is inside the scrolling body.
+  check('Save & add another is sticky within the review body',
+        pinned.anotherSticky === true, JSON.stringify(pinned));
+  check('Save & add another is reachable without scrolling',
+        pinned.anotherVisibleOnOpen === true && pinned.anotherClearsBar === true,
+        JSON.stringify(pinned));
+  check('Save & add another floats over the list mid-scroll',
+        pinned.anotherFloatsMidList === true, JSON.stringify(pinned));
+  check('Save & add another settles into its own slot at the end of the list',
+        pinned.anotherVisibleAtEnd === true && pinned.anotherSettledAboveBar === true
+        && pinned.anotherSettledAtEnd === true, JSON.stringify(pinned));
 
   // ---- Time grouping: two nearby logs share one cluster -------------------
   await evalJson(`(async () => {

@@ -252,6 +252,28 @@ input, select, button { font: inherit; color: inherit; }
 .save-another { width: 100%; margin-top: 16px; }
 .save-another + .sheet-btns { margin-top: 10px; }
 
+/* The review sheet pins its Cancel/Add-to-log row (see .sheet-review below),
+   but "Save & add another" lives inside the scroll area -- and that area is
+   taller than the viewport even for a one-item meal (measured: the button sat
+   at y=736 in a 496px-tall window). So it is stuck to the bottom of the
+   scroller: always reachable without scrolling, and it settles into its normal
+   slot at the end of the list once you scroll there. The opaque background is
+   required, not decorative -- without it the component rows scroll visibly
+   underneath it. */
+.sheet-review .save-another {
+  position: sticky; bottom: 0; z-index: 2;
+  /* Opaque panel colour + a fade above it (same trick as .save-bar): content
+     scrolling underneath must not read through the button. */
+  background: linear-gradient(to bottom, transparent, var(--panel) 14px) top/100% 14px no-repeat,
+              var(--panel-2);
+  padding-top: 14px;
+}
+/* Respect reduced transparency: the float relies on a paint-over effect, so
+   drop it and fall back to scrolling to the button. */
+@media (prefers-reduced-transparency: reduce) {
+  .sheet-review .save-another { position: static; }
+}
+
 /* ---------------------------------------------------------------- meals */
 .section-head { display: flex; align-items: baseline; justify-content: space-between; margin: 20px 0 8px; }
 .section-head h2 { font-size: 15px; margin: 0; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
@@ -439,7 +461,10 @@ button { cursor: pointer; }
   -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
   padding-bottom: 4px; }
 .sheet-review .review-actions { flex: none; margin: 0;
-  padding: 12px 0 calc(16px + var(--safe-b)); border-top: 1px solid var(--line); }
+  padding: 12px 0 calc(16px + var(--safe-b)); border-top: 1px solid var(--line);
+  /* Opaque: the sticky button above it shares this edge and scrolling content
+     must not show through the seam. */
+  background: var(--panel); }
 .sheet-btns { display: flex; gap: 10px; margin-top: 16px; }
 .sheet-btns .ghost { flex: 1; padding: 13px; }
 .sheet-btns .primary { flex: 2; }
