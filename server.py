@@ -1861,7 +1861,63 @@ def _genericize_estimate(meal: dict) -> dict:
         else:
             item["detail"] = detail
         _repair_estimate_calories(item)
+    _reconcile_raw_with_repairs(meal)
     return meal
+
+
+def _reconcile_raw_with_repairs(meal: dict) -> None:
+    """Mirror calorie repairs into the saved raw estimate.
+
+    `_raw` is captured in _run_chain before this runs, so it keeps the model's
+    original numbers. That is right for debugging, but the adaptive calibrator
+    reads raw_json as the model's PRE-CALIBRATION prediction and compares it
+    against what the user actually saved. If the repair raised psyllium from 10
+    to 34 and raw still said 10, the loop would measure a 24 kcal model error
+    that never existed and derive a ~0.29x multiplier -- which, once applied,
+    would scale every future estimate down by about three quarters. A guard that
+    feeds a self-reinforcing miscalibration is worse than no guard, so a repaired
+    item's raw figure is corrected to the same value.
+
+    The item list and the total_* figures are both adjusted, by the total repair
+    delta rather than per-item recomputation, so raw totals stay internally
+    consistent even if the model's own totals were already inconsistent.
+    """
+    items = meal.get("items") or []
+    raw = meal.get("_raw")
+    if not isinstance(raw, dict) or not isinstance(items, list):
+        return
+    raw_items = raw.get("items")
+    delta = 0.0
+    for i, item in enumerate(items):
+        if not item.get("_calories_repaired"):
+            continue
+        if not (isinstance(raw_items, list) and i < len(raw_items)
+                and isinstance(raw_items[i], dict)):
+            continue
+        ri = raw_items[i]
+        try:
+            old = float(ri.get("calories") or 0)
+        except (TypeError, ValueError):
+            continue
+        new = float(item.get("calories") or 0)
+        ri["calories"] = new
+        delta += new - old
+        # Mark it so the provenance is visible in the stored payload rather than
+        # looking like a figure the model produced itself.
+        ri["calories_repaired"] = True
+    if not delta:
+        return
+    for key in ("total_calories", "calories_total", "calories"):
+        if key in raw:
+            try:
+                raw[key] = round(float(raw.get(key) or 0) + delta, 1)
+            except (TypeError, ValueError):
+                pass
+    # Totals that were integers stay integers (see _repair_estimate_calories).
+    for key in ("total_calories", "calories_total", "calories"):
+        v = raw.get(key)
+        if isinstance(v, float) and float(v).is_integer():
+            raw[key] = int(v)
 
 
 # The calorie floor implied by macros is 4 kcal per gram of TOTAL carbohydrate
@@ -1927,6 +1983,7 @@ def _repair_estimate_calories(item: dict) -> None:
                                     and re.fullmatch(r"[+-]?\d+", raw_cal.strip())):
         repaired = int(round(repaired))
     item["calories"] = repaired
+    item["_calories_repaired"] = True
 
 
 # ------------------------------------------------------------ input checks

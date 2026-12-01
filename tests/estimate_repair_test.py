@@ -47,6 +47,15 @@ def repair(calories, protein=0, carbs=0, fat=0, fiber=0, grams=10, name="test"):
     return item.get("calories", "<key removed>")
 
 
+def _safe_genericize(meal):
+    """Return True if _genericize_estimate survives this payload."""
+    try:
+        server._genericize_estimate(meal)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def num(v):
     """Coerce a repair result to float for comparisons, or -1 for a value that
     was never a usable number. Checks compare through this so a repair that
@@ -171,6 +180,67 @@ empty = server._genericize_estimate({"items": []})
 check("an estimate with no items is returned unchanged", empty["items"] == [])
 check("_genericize_estimate tolerates a meal with no items key",
       server._genericize_estimate({}) == {})
+
+
+# --- the repair must not poison the calibration baseline ----------------
+# raw_json is the calibrator's idea of the model's pre-calibration prediction.
+# `_raw` is captured before the repair runs, so if the repair raised an item and
+# raw kept the impossible number, the loop would measure a model error that never
+# happened and derive a multiplier that shrinks every future estimate. A guard
+# that feeds self-reinforcing miscalibration is worse than no guard.
+from app import adaptive  # noqa: E402
+
+raw = {"items": [{"name": "psyllium", "grams": 10, "calories": 10, "protein": 0,
+                  "carbs": 8.6, "fat": 0, "fiber": 8.6}],
+       "total_calories": 10, "total_protein": 0, "total_carbs": 8.6, "total_fat": 0}
+meal = {"items": [dict(i) for i in raw["items"]], "calories": 10, "_raw": raw}
+server._genericize_estimate(meal)
+saved_cal = num(meal["items"][0]["calories"])
+pred = adaptive.prediction_from_raw(raw)
+check("a repaired estimate leaves no phantom calibration error",
+      abs(num(pred["calories"]) - saved_cal) < 0.5,
+      f"prediction {pred['calories']} vs saved {saved_cal}")
+check("the implied calibration multiplier stays ~1.0 (no self-reinforcing drift)",
+      saved_cal > 0 and 0.95 <= num(pred["calories"]) / saved_cal <= 1.05,
+      f"{num(pred['calories']) / saved_cal:.2f}x")
+check("the raw item value is reconciled to the repaired value",
+      num(raw["items"][0]["calories"]) == saved_cal, raw["items"][0]["calories"])
+check("the raw total is adjusted by the repair delta",
+      num(raw["total_calories"]) == saved_cal, raw["total_calories"])
+check("the repair is marked in the stored raw payload (provenance stays honest)",
+      raw["items"][0].get("calories_repaired") is True, raw["items"][0])
+
+# A meal with several items: only the impossible one is touched, and the raw
+# totals stay internally consistent with the raw items.
+raw2 = {"items": [{"name": "psyllium", "calories": 10, "carbs": 8.6, "protein": 0, "fat": 0},
+                  {"name": "chicken", "calories": 330, "carbs": 0, "protein": 40, "fat": 15}],
+        "total_calories": 340}
+meal2 = {"items": [dict(i) for i in raw2["items"]], "_raw": raw2}
+server._genericize_estimate(meal2)
+check("only the impossible item is repaired in a multi-item meal",
+      meal2["items"][1]["calories"] == 330 and num(meal2["items"][0]["calories"]) == 34,
+      [i["calories"] for i in meal2["items"]])
+check("raw totals absorb exactly the repair delta",
+      num(raw2["total_calories"]) == 364, raw2["total_calories"])
+check("an unrepaired item is not flagged in raw",
+      "calories_repaired" not in raw2["items"][1], raw2["items"][1])
+
+# No raw payload at all (editing, re-log, a provider that returned nothing).
+try:
+    server._genericize_estimate({"items": [{"name": "x", "calories": 10, "carbs": 8.6,
+                                           "protein": 0, "fat": 0, "fiber": 8.6}]})
+    ok_noraw = True
+except Exception as exc:  # noqa: BLE001
+    ok_noraw = False
+check("a meal with no _raw payload repairs without crashing", ok_noraw)
+check("a non-dict _raw payload does not crash the repair",
+      _safe_genericize({"items": [{"name": "x", "calories": 10, "carbs": 8.6}],
+                        "_raw": "not a dict"}))
+check("raw whose item list is shorter than the meal does not crash",
+      _safe_genericize({"items": [{"name": "x", "calories": 10, "carbs": 8.6},
+                                  {"name": "y", "calories": 10, "carbs": 8.6}],
+                        "_raw": {"items": [{"name": "x", "calories": 10}]}}))
+
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
