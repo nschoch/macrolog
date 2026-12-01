@@ -186,7 +186,30 @@ def _build_stamp() -> dict:
             "source": info["source"] or "unknown"}
 
 
-BUILD = _build_stamp()
+def _build_stamp_cached() -> dict:
+    """Read once at startup, then re-read when BUILD.json/VERSION change on
+    disk, so publishing a release (which writes BUILD.json next to the app)
+    updates the UI stamp without a restart."""
+    cache = {"sig": None, "stamp": None}
+
+    def get() -> dict:
+        try:
+            sig = tuple(
+                (os.path.getmtime(os.path.join(ROOT, f)),
+                 os.path.getsize(os.path.join(ROOT, f)))
+                for f in ("BUILD.json", "VERSION")
+                if os.path.exists(os.path.join(ROOT, f)))
+        except OSError:
+            sig = None
+        if cache["stamp"] is not None and sig == cache["sig"]:
+            return cache["stamp"]
+        stamp = _build_stamp()
+        cache["sig"], cache["stamp"] = sig, stamp
+        return stamp
+    return get
+
+
+BUILD = _build_stamp_cached()
 
 
 DEFAULT_SETTINGS = {
@@ -558,7 +581,7 @@ class Api:
             "weights_count": len(rows),
             # What version of the code is running, and when it was published
             # (git tag + commit date; "dev"/"unknown" outside a tagged tree).
-            "build": dict(BUILD),
+            "build": BUILD(),
             # Newest weigh-in, so the dock can prefill it and warn when the
             # user has gone too long without one (trend quality decays fast).
             "last_weight": ({
@@ -2713,6 +2736,8 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if u.path == "/healthz":                # liveness probe; no auth, no data
             return self._json(200, {"ok": True})
+        if u.path == "/version":       # public build stamp; no personal data
+            return self._json(200, BUILD())
         if u.path in ("/health/day", "/health/today"):
             return self._health_day(q)
         if u.path == "/health/pending":

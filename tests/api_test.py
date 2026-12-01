@@ -197,6 +197,12 @@ if cal:
               <= 0.5, f"saved={got.get('calories')} items={got.get('items')}")
         req(f"/api/meals/{sid}", "DELETE")
 
+# 4y. /version is public (no session) and always answers with a build stamp.
+st, v = req("/version")
+check("public /version answers 200", st == 200, str(st))
+check("public /version has version + released",
+      bool(v.get("version")) and bool(v.get("released")), str(v)[:120])
+
 # 4z. Build stamp: Settings shows a version + publish date. The payload must
 # always carry a non-empty version (git tag / "dev"), an ISO-ish released
 # date, and a source that is never the un-substituted template.
