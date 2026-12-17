@@ -5,9 +5,11 @@
 - **Public URL:** https://foodlogger.theschochs.com — use this; `macrolog.theschochs.com` is not the app.
 - **LXC:** `root@10.20.10.33`, hostname `foodlogger`.
 - **App:** `/opt/macrolog`, systemd service `macrolog`, data in `/opt/macrolog/data`.
+- **Live version:** 1.0.7, commit `b7a49a6`, released 2026-12-17T14:46:00Z, source `release`.
 - **Deploy:** build a tar excluding `.git`, `data/`, `.env`, `__pycache__`, `*.pyc`, `._*`; scp to `/root`; stop `macrolog`; extract over `/opt/macrolog`; `chown -R macrolog:macrolog /opt/macrolog`; `chmod 700 /opt/macrolog/data`; remove `__pycache__`; start `macrolog`.
+- **Tagged release:** `deploy/release.sh <tag>` rsyncs code in place and preserves `data/`, `.env`, `.venv`, and `tls/`; rsync was installed on the LXC on 2026-12-17.
 - **Never overwrite:** `/opt/macrolog/.env` or `/opt/macrolog/data/`.
-- **Pre-deploy backups:** `/root/macrolog-code-backup-20261031-042905.tgz` and `...-044305.tgz`, `...-125125.tgz`, `...-125725.tgz`, `...-131349.tgz`, `...-152504.tgz`, `...-153841.tgz` (code only). Latest deploys (2026-11-02): code `/root/macrolog-code-backup-20261102-122610.tgz`, DB `/root/macrolog-db-backup-20261102-122610.sqlite`; second deploy code `/root/macrolog-code-backup-20261102-123538.tgz`, DB `/root/macrolog-db-backup-20261102-123538.sqlite`, photos `/root/macrolog-photos-backup-20261102-123538.tgz` (115 MB, pre-shrink originals).
+- **Pre-deploy backups:** `/root/macrolog-code-backup-20261031-042905.tgz` and `...-044305.tgz`, `...-125125.tgz`, `...-125725.tgz`, `...-131349.tgz`, `...-152504.tgz`, `...-153841.tgz` (code only). Latest deploys (2026-11-02): code `/root/macrolog-code-backup-20261102-122610.tgz`, DB `/root/macrolog-db-backup-20261102-122610.sqlite`; second deploy code `/root/macrolog-code-backup-20261102-123538.tgz`, DB `/root/macrolog-db-backup-20261102-123538.sqlite`, photos `/root/macrolog-photos-backup-20261102-123538.tgz` (115 MB, pre-shrink originals). Latest deploy (2026-12-17): code `/root/macrolog-code-backup-20261217-144536.tgz`, DB `/root/macrolog-db-backup-20261217-144536.sqlite`.
 - **Known pre-existing warning:** systemd ignores a malformed `GEMINI…KEY=` line in `/opt/macrolog/.env`; `.env` was left untouched.
 
 ## Current state
@@ -865,3 +867,6 @@ pkill pattern that keeps killing the test server mid-run (the suite's
   rsync, excluding `data/`, `.env`, `.venv`, and `tls/`, and keeps a code-only
   backup for rollback. Simulated success and rollback paths locally; data and
   directory inodes stayed in place.
+- Deployed as 1.0.7 on 2026-12-17 via `deploy/release.sh`; public `/version`
+  reports commit `b7a49a6`. LXC DB integrity check passed; pre-deploy code and
+  DB backups are in `/root`.
