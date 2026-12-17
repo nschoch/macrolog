@@ -4,8 +4,8 @@
    stale code can't be reused even from this cache. */
 // Bump this whenever the shell/API contract changes. A stale worker with an
 // older cache is the most common reason a hard refresh still shows old UI.
-const CACHE = 'macrolog-shell-v40';
-const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
+const CACHE = 'macrolog-shell-v41';
+const SHELL = ['/', '/app.js', '/app.css', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
@@ -16,7 +16,15 @@ self.addEventListener('install', (e) => {
       // home-screen web app starts in (iOS gives it its own cookie jar). One
       // failed entry used to abort the install, so the worker never activated
       // and every launch retried the same broken install.
-      Promise.all(SHELL.map((url) => c.add(url).catch(() => {})))
+      Promise.all(SHELL.map((url) =>
+        fetch(url, { redirect: 'manual' }).then((res) => {
+          // Never cache a login redirect under '/': only a direct 200 shell
+          // response is safe to store.
+          if (!res.ok || res.type !== 'basic' || res.redirected) return;
+          if (new URL(res.url).pathname !== new URL(url, self.location.origin).pathname) return;
+          return c.put(url, res);
+        }).catch(() => {})
+      ))
     ).then(() => self.skipWaiting())
   );
 });
@@ -42,7 +50,10 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(
     fetch(e.request)
       .then((res) => {
-        if (res.ok && res.type === 'basic') {
+        // A signed-out '/' answers with a redirect to the login page. Caching
+        // that under '/' would serve the login page as the app shell offline.
+        if (res.ok && res.type === 'basic' && !res.redirected
+            && new URL(res.url).pathname === url.pathname) {
           const copy = res.clone();
           // Replace older ?v= build copies of the same file instead of piling up.
           caches.open(CACHE)
@@ -51,7 +62,9 @@ self.addEventListener('fetch', (e) => {
         }
         return res;
       })
-      .catch(() => caches.match(e.request).then((hit) =>
+      // index.html requests /app.js?v=<mtime> and /app.css?v=<mtime>; the
+      // install precache is unversioned, so match without the query string.
+      .catch(() => caches.match(e.request, { ignoreSearch: true }).then((hit) =>
         // The '/' shell is a valid fallback for a page load, never for a
         // script or stylesheet request (that would hand HTML to <script>).
         hit || (e.request.mode === 'navigate' ? caches.match('/') : Response.error())))

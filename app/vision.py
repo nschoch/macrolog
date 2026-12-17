@@ -194,14 +194,17 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 90) -> dict:
         with _OPENER.open(req, timeout=timeout) as resp:
             return json.loads(_read_capped(resp))
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:500]
+        body = e.read(500).decode(errors="replace")[:500]
         raise ProviderError(f"HTTP {e.code}: {body}") from None
     except urllib.error.URLError as e:
         raise ProviderError(f"network: {e.reason}") from None
 
 
-def _get_json(url: str, headers: dict, timeout: int = 45) -> dict:
-    req = urllib.request.Request(url, headers={**headers})
+def _get_json(url: str, headers: dict, timeout: int = 45,
+              payload: dict | None = None) -> dict:
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={**headers},
+                                 method="GET")
     with _OPENER.open(req, timeout=timeout) as resp:
         return json.loads(_read_capped(resp))
 
@@ -256,7 +259,7 @@ def normalize(data: dict) -> dict:
     items = data.get("items") or []
     tot = {"calories": 0.0, "protein": 0.0, "carbs": 0.0, "fat": 0.0, "fiber": 0.0}
     clean_items = []
-    for it in items:
+    for raw_index, it in enumerate(items):
         if not isinstance(it, dict):
             continue
         row = {
@@ -274,6 +277,9 @@ def normalize(data: dict) -> dict:
             # 20 g carbs" and wrongly imply carbs should be raised.
             "fiber": max(0.0, min(_num(it.get("fiber")),
                                   max(0.0, _num(it.get("carbs"))))),
+            # Keep the source position so a later repair can find the matching
+            # raw item even when normalize() drops an empty-name item.
+            "_raw_index": raw_index,
         }
         if row["name"]:
             clean_items.append(row)
@@ -446,17 +452,20 @@ class GeminiProvider:
         url = f"{self.base}/v1beta/models/{self.model}:generateContent"
         # Text-only calls answer in seconds; don't inherit the image timeout.
         url_try = url
+        payload = {
+            "contents": [{"parts": [{"text": TEXT_PROMPT + "\n\nMeal description:\n" + text}]}],
+            "generationConfig": {"temperature": 0.1,
+                                 "responseMimeType": "application/json"},
+        }
         try:
-            data = _post(url_try, {
-                "contents": [{"parts": [{"text": TEXT_PROMPT + "\n\nMeal description:\n" + text}]}],
-                "generationConfig": {"temperature": 0.1,
-                                     "responseMimeType": "application/json"},
-            }, {"x-goog-api-key": self.key}, timeout=45)
-        except urllib.error.HTTPError as e:
-            if e.code != 405:
+            data = _post(url_try, payload,
+                         {"x-goog-api-key": self.key}, timeout=45)
+        except ProviderError as e:
+            if not str(e).startswith("HTTP 405:"):
                 raise
             # Some gateways only accept GET:generateContent with a JSON body.
-            data = _get_json(url_try, {"x-goog-api-key": self.key})
+            data = _get_json(url_try, {"x-goog-api-key": self.key},
+                             payload=payload)
         try:
             parts = data["candidates"][0]["content"]["parts"]
         except (KeyError, IndexError):

@@ -34,6 +34,7 @@ _UNITS = (
     r"pouches?|packages?|packs?|packets?|containers?|bottles?|bars?|scoops?|"
     r"handfuls?|palmfuls?|shots?|units?)"
 )
+_FRACTION_AMOUNT = re.compile(rf"\b\d+\s*/\s*\d+\s*{_UNITS}\b", re.I)
 _AMOUNT = re.compile(rf"\b\d+(?:[.,]\d+)?\s*{_UNITS}\b", re.I)
 _ANY_NUMBER = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 
@@ -186,14 +187,17 @@ def _clean(name: str) -> str:
     s = s.replace("½", " ").replace("¼", " ").replace("¾", " ")
     while _PAREN.search(s):                 # labels can nest "(1 photo(s))"
         s = _PAREN.sub(" ", s)
+    s = _FRACTION_AMOUNT.sub(" ", s)
     s = _FRACTION.sub(" ", s)
     s = _PERCENT.sub(" ", s)
     s = _AMOUNT.sub(" ", s)
     s = _ANY_NUMBER.sub(" ", s)
-    s = re.sub(r"[^a-z0-9' ]+", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    # Drop brand phrases before punctuation normalization so hyphenated names
+    # such as "Jell-O" and "fat-free" still match their phrase entries.
     for phrase in sorted(_PHRASE_DROP, key=len, reverse=True):
         s = re.sub(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", " ", s)
+    s = re.sub(r"[^a-z0-9' ]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -204,6 +208,7 @@ def _specifics(name: str) -> str:
     s = s.replace("½", " ").replace("¼", " ").replace("¾", " ")
     while _PAREN.search(s):
         s = _PAREN.sub(" ", s)
+    s = _FRACTION_AMOUNT.sub(" ", s)
     s = _FRACTION.sub(" ", s)
     s = _PERCENT.sub(" ", s)
     s = _AMOUNT.sub(" ", s)

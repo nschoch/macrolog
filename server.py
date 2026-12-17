@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -67,6 +68,7 @@ from app.vision import (PROVIDER_KINDS, ImageTooLarge, ProviderError,
                         estimate_meal, estimate_photo, estimate_text,
                         provider_default_base,
                         env_key_for, _same_base,
+                        _read_capped,
                         provider_default_model, provider_env_key,
                         provider_key_source)
 from app import auth as OIDC
@@ -544,7 +546,11 @@ class Api:
         item_map = db.items_for_date(t, owner)
         consumed = {k: round(sum(float(m[k]) for m in meals), 1)
                     for k in ("calories", "protein", "carbs", "fat", "fiber")}
-        rows = db.query("SELECT date, value FROM weights WHERE owner=? ORDER BY date", (owner,))
+        # The trend must describe the day being viewed. Future-dated rows were
+        # displayed here but ignored by adapt_targets (which filters <= today).
+        rows = db.query(
+            "SELECT date, value FROM weights WHERE owner=? AND date <= ? ORDER BY date",
+            (owner, t))
         trend = weight_trend(rows)
         detail = _target_snapshot(s, trend, owner)
         target = detail["target"]
@@ -630,12 +636,13 @@ class Api:
         if not meal["items"] and not meal["calories"]:
             _unlink(path)
             return 422, {"error": meal.get("notes") or "no food detected in image"}
+        baseline = _calibration_baseline(meal)
         s = get_settings(owner)
         changed = False
         if s.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "raw": meal.get("_raw"),
+               "raw": baseline,
                "calibrated": meal.get("calibration"), "temp_photo": os.path.basename(path)}
         errs = meal.get("_provider_errors")
         if errs:
@@ -680,12 +687,13 @@ class Api:
             for path in images:
                 _unlink(path)
             return 422, {"error": meal.get("notes") or "no food recognized"}
+        baseline = _calibration_baseline(meal)
         cur = get_settings(owner)
         changed = False
         if cur.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "raw": meal.get("_raw"),
+               "raw": baseline,
                "calibrated": meal.get("calibration"),
                # Client keeps these and hands them back on save so every photo
                # ends up attached to the meal rather than orphaned in tmp.
@@ -695,7 +703,7 @@ class Api:
         # well-calibrated judge of whether this total is plausible for the
         # photo. Adds ~150 ms and fails open.
         try:
-            if images and s.get("jev_crosscheck"):
+            if images and cur.get("jev_crosscheck"):
                 out["crosscheck"] = JEVC.crosscheck(
                     images, meal.get("calories") or 0, meal.get("description") or "")
         except Exception:                             # noqa: BLE001
@@ -731,12 +739,13 @@ class Api:
             return 500, {"error": "estimate failed; see server log"}
         if not meal["items"] and not meal["calories"]:
             return 422, {"error": meal.get("notes") or "no food recognized in image"}
+        baseline = _calibration_baseline(meal)
         cur = get_settings(owner)
         changed = False
         if cur.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "raw": meal.get("_raw"),
+               "raw": baseline,
                "calibrated": meal.get("calibration"), "photos": names}
         try:
             if paths and cur.get("jev_crosscheck"):
@@ -768,12 +777,13 @@ class Api:
             return 422, {"error": meal.get("notes") or "no food recognized in that description"}
         # NOTE: don't reuse `s` for the settings dict — it would shadow the
         # Content-Length value computed by _json() (late-binding closure bug).
+        baseline = _calibration_baseline(meal)
         cur = get_settings(owner)
         changed = False
         if cur.get("calibrate_estimates"):
             meal, changed = apply_calibration(meal, calibration_multipliers(db, owner=owner))
         out = {"estimate": meal, "provider": provider, "model": model,
-               "raw": meal.get("_raw"),
+               "raw": baseline,
                "calibrated": meal.get("calibration")}
         errs = meal.get("_provider_errors")
         if errs:
@@ -813,6 +823,9 @@ class Api:
         # of truth); otherwise fall back to the flat totals the client sent.
         if items:
             meal.update(_sum_items(items))
+        # Fiber is a subset of carbs. Enforce the invariant for flat totals too
+        # (item totals are clamped in _sanitize_items).
+        meal["fiber"] = min(meal["fiber"], meal["carbs"])
         # Zero-calorie entries are legitimate (creatine, sunfiber, black coffee,
         # supplements). Only reject when there is nothing at all to record.
         has_content = bool(str(meal.get("description") or "").strip()) or bool(items)
@@ -844,7 +857,11 @@ class Api:
             provider=(str(body.get("provider") or "").lower()
                       if str(body.get("provider") or "").lower() in PROVIDER_KINDS else ""),
             model=str(body.get("model") or "")[:60],
-            raw_json=json.dumps(body.get("raw") or {})[:8000], owner=owner)
+            # Never slice serialized JSON: a truncated payload is invalid and
+            # silently disables the calibration loop. The baseline is small;
+            # SQLite TEXT handles the full document.
+            raw_json=json.dumps(body.get("raw") or {}, separators=(",", ":")),
+            owner=owner)
         try:
             if items:
                 db.replace_meal_items(mid, items)
@@ -995,9 +1012,18 @@ class Api:
             body = {**body, "date": _iso_date(body["date"])}
         new_date = old["date"]
         if items is not None:
-            summed = _sum_items(items)
-            fields.update(summed)          # totals follow components
+            if items:
+                summed = _sum_items(items)
+                fields.update(summed)      # totals follow components
+            # An explicit empty list clears the component rows. The caller may
+            # be switching to flat manual totals in the same PATCH, so do not
+            # overwrite those totals with a zero sum.
             db.replace_meal_items(mid, items)
+        if "fiber" in fields or "carbs" in fields:
+            carbs = fields.get("carbs", old["carbs"])
+            fiber = fields.get("fiber", old["fiber"])
+            if fiber > carbs:
+                fields["fiber"] = carbs
         # Date/time edits (only when provided).
         upd_ts = None
         if body.get("date") or body.get("time"):
@@ -1029,10 +1055,9 @@ class Api:
             prediction=prediction_from_raw(raw_payload))
         s = get_settings(owner)
         _maybe_adapt(s, owner=owner)
-        summary_dates = {old["date"], new_date}
         result = {"updated": True, "corrections_recorded": n,
                   "multipliers": calibration_multipliers(db, owner=owner)}
-        result.update(_day_summary(list(summary_dates)[0], owner))
+        result.update(_day_summary(new_date, owner))
         return 200, result
 
     @staticmethod
@@ -1054,7 +1079,12 @@ class Api:
         # Trust the unit the CLIENT declared for this value; fall back to the
         # stored preference only if it omitted one. Never guess silently.
         unit = str(body.get("unit") or get_settings(owner).get("units", "metric")).lower()
-        val = raw / LB_PER_KG if unit in ("lb", "imperial", "lbs") else raw
+        if unit in ("kg", "metric"):
+            val = raw
+        elif unit in ("lb", "lbs", "imperial"):
+            val = raw / LB_PER_KG
+        else:
+            return 400, {"error": "weight unit must be kg or lb"}
         if val <= 0 or val > 700:      # validated in canonical kg
             return 400, {"error": "weight out of range"}
         d = _iso_date(body.get("date"), today_str(h._tz()))
@@ -1082,14 +1112,16 @@ class Api:
             "WHERE date >= ? AND owner=? GROUP BY date "
             "ORDER BY date", (start, owner))
         weights = db.query(
-            "SELECT date, value FROM weights WHERE date >= ? AND owner=? ORDER BY date", (start, owner))
+            "SELECT date, value FROM weights WHERE date >= ? AND date <= ? AND owner=? ORDER BY date",
+            (start, today_str(h._tz()), owner))
         bf = db.query("SELECT date, value FROM body_fat WHERE date >= ? AND owner=? ORDER BY date",
                       (start, owner))
         ex = db.query("SELECT date, SUM(calories) c FROM exercises WHERE date >= ? AND owner=? "
                       "GROUP BY date", (start, owner))
         s = get_settings(owner)
         all_weights = db.query(
-            "SELECT date, value FROM weights WHERE owner=? ORDER BY date", (owner,))
+            "SELECT date, value FROM weights WHERE owner=? AND date <= ? ORDER BY date",
+            (owner, today_str(h._tz())))
         target = _target_snapshot(s, weight_trend(all_weights), owner)["target"]
         return 200, {
             "days": days, "target": target,
@@ -1191,7 +1223,9 @@ class Api:
     def GET_settings(h, q, body):
         owner = getattr(h, "owner", "default")
         s = get_settings(owner)
-        rows = db.query("SELECT date, value FROM weights WHERE owner=? ORDER BY date", (owner,))
+        rows = db.query(
+            "SELECT date, value FROM weights WHERE owner=? AND date <= ? ORDER BY date",
+            (owner, today_str(h._tz())))
         detail = _target_snapshot(s, weight_trend(rows), owner)
         targets = macronutrient_targets(
             detail["target"], {**s, "_current_weight_kg": detail.get("current_kg")})
@@ -1225,7 +1259,10 @@ class Api:
         if personal.get("calorie_target_locked") is True:
             # A lock is a freeze: auto-adapt must not remain enabled in the UI.
             personal["auto_adapt"] = False
-            if personal.get("calorie_target") is None:
+            # Only compute a target when the caller explicitly cleared it.
+            # A lock-only PUT must freeze the stored target, not replace it
+            # with a fresh formula estimate.
+            if "calorie_target" in personal and personal.get("calorie_target") is None:
                 # Use the settings as they will be AFTER this save, and never
                 # lock below BMR (a -5 kg/week rate used to lock -3061 kcal).
                 merged = {**current, **personal}
@@ -1240,7 +1277,9 @@ class Api:
         if personal:
             save_user_settings(owner, personal)
         s = get_settings(owner)
-        rows = db.query("SELECT date, value FROM weights WHERE owner=? ORDER BY date", (owner,))
+        rows = db.query(
+            "SELECT date, value FROM weights WHERE owner=? AND date <= ? ORDER BY date",
+            (owner, today_str(h._tz())))
         detail = _target_snapshot(s, weight_trend(rows), owner)
         targets = macronutrient_targets(
             detail["target"], {**s, "_current_weight_kg": detail.get("current_kg")})
@@ -1317,10 +1356,15 @@ class Api:
         # Connections shared by other accounts are not part of this user's
         # backup; they remain owned by whoever shared them.
         settings.pop("shared_providers", None)
+        meals = []
+        for m in db.query("SELECT * FROM meals WHERE owner=? ORDER BY ts", (owner,)):
+            row = _meal_dict(m, db.items_for_meal(m["id"]))
+            row["raw_json"] = m["raw_json"] if "raw_json" in m.keys() else None
+            meals.append(row)
         return 200, {
             "exported_at": datetime.now().isoformat(timespec="seconds"),
             "settings": settings,
-            "meals": [_meal_dict(m) for m in db.query("SELECT * FROM meals WHERE owner=? ORDER BY ts", (owner,))],
+            "meals": meals,
             "weights": [dict(r) for r in db.query("SELECT date,value FROM weights WHERE owner=? ORDER BY date", (owner,))],
             "body_fat": [dict(r) for r in db.query("SELECT date,value FROM body_fat WHERE owner=? ORDER BY date", (owner,))],
             "exercises": [dict(r) for r in db.query("SELECT date,name,calories FROM exercises WHERE owner=? ORDER BY date", (owner,))],
@@ -1372,7 +1416,7 @@ class Api:
                 # the request fail on any 3xx instead of following it.
                 opener = urllib.request.build_opener(_NoRedirect())
                 with opener.open(req, timeout=30) as r:
-                    json.loads(r.read())
+                    json.loads(_read_capped(r))
                 results.append({"id": p.get("id"), "kind": kind, "model": model,
                                 "shared_by": shared_by, "ok": True,
                                 "ms": int((time.time() - t0) * 1000)})
@@ -1380,7 +1424,7 @@ class Api:
                 msg = str(e)
                 if hasattr(e, "read"):
                     try:
-                        msg = e.read().decode()[:200]
+                        msg = e.read(1000).decode(errors="replace")[:200]
                     except Exception:
                         pass
                 if key:
@@ -1422,9 +1466,9 @@ def _open_json(url: str, headers: dict | None = None, timeout: int = 20):
     opener = urllib.request.build_opener(_NoRedirect())
     try:
         with opener.open(req, timeout=timeout) as r:
-            raw = r.read()
+            raw = _read_capped(r)
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:300]
+        body = e.read(1000).decode(errors="replace")[:300]
         raise ValueError(f"HTTP {e.code}: {body}") from None
     except urllib.error.URLError as e:
         raise ValueError(f"network: {e.reason}") from None
@@ -1597,11 +1641,15 @@ def _clean_providers(raw, existing=None) -> list[dict]:
         entry = {"id": pid, "kind": kind, "model": model,
                  "base_url": base, "enabled": enabled, "shared": shared}
 
-        # Only carry a key across an edit of the same provider kind; changing
-        # OpenAI -> OpenRouter must not silently reuse the old credential. A
-        # non-empty api_key always wins over clear_key so the two controls
-        # cannot cancel each other out in a surprising order.
-        carries_key = same_kind
+        # Only carry a key across an edit of the same provider kind AND the
+        # same effective base URL. Changing OpenAI -> OpenRouter, or pointing
+        # a saved provider at a new host, must not silently reuse the old
+        # credential. A non-empty api_key always wins over clear_key so the two
+        # controls cannot cancel each other out in a surprising order.
+        saved_base = str((src or {}).get("base_url") or "").strip().rstrip("/")
+        effective_saved = saved_base or provider_default_base(kind)
+        effective_new = base.rstrip("/") or provider_default_base(kind)
+        carries_key = same_kind and _same_base(effective_new, effective_saved)
         new_key = str(item.get("api_key") or "").strip()
         if len(new_key) > 500:
             raise ValueError("API key is too long")
@@ -1733,7 +1781,7 @@ def _target_snapshot(s: dict, trend: dict, owner: str = "default") -> dict:
             f"{_kcal(res.get('target') or auto_target)} kcal")
     if res.get("reason") and not res.get("adjusted"):
         auto_lines.append(f"Adaptive engine: {res['reason']}.")
-    if res.get("adjusted") or res.get("logged_avg") is not None:
+    if res.get("adjusted") or res.get("maintenance") is not None:
         auto_hint = f"Auto target {_kcal(auto_target)} kcal — adaptive from your weight trend."
     else:
         auto_hint = (f"Auto target {_kcal(auto_target)} kcal — formula estimate; "
@@ -1861,8 +1909,39 @@ def _genericize_estimate(meal: dict) -> dict:
         else:
             item["detail"] = detail
         _repair_estimate_calories(item)
+    items = [it for it in (meal.get("items") or []) if isinstance(it, dict)]
+    if items:
+        # The review sheet and the save path both treat the item sum as the
+        # meal total. Keep the estimate response on that same contract.
+        meal.update(_sum_items(items))
     _reconcile_raw_with_repairs(meal)
+    for item in items:
+        item.pop("_raw_index", None)
     return meal
+
+
+def _calibration_baseline(meal: dict) -> dict:
+    """The normalized, pre-calibration numbers the user actually saw.
+
+    Calibration must compare a user's edit against this baseline, not against
+    the model's untouched totals. For itemized meals the review sheet shows the
+    item sum, so that sum is the baseline even when normalize() trusted a
+    slightly different model total.
+    """
+    items = [it for it in (meal.get("items") or []) if isinstance(it, dict)]
+    if items:
+        totals = _sum_items(items)
+    else:
+        totals = {k: meal.get(k, 0) for k in
+                  ("calories", "protein", "carbs", "fat", "fiber")}
+    return {
+        "total_calories": totals.get("calories", 0),
+        "total_protein": totals.get("protein", 0),
+        "total_carbs": totals.get("carbs", 0),
+        "total_fat": totals.get("fat", 0),
+        "total_fiber": totals.get("fiber", 0),
+        "items": [dict(it) for it in items],
+    }
 
 
 def _reconcile_raw_with_repairs(meal: dict) -> None:
@@ -1891,10 +1970,13 @@ def _reconcile_raw_with_repairs(meal: dict) -> None:
     for i, item in enumerate(items):
         if not item.get("_calories_repaired"):
             continue
-        if not (isinstance(raw_items, list) and i < len(raw_items)
-                and isinstance(raw_items[i], dict)):
+        raw_index = item.get("_raw_index", i)
+        if not isinstance(raw_index, int):
+            raw_index = i
+        if not (isinstance(raw_items, list) and 0 <= raw_index < len(raw_items)
+                and isinstance(raw_items[raw_index], dict)):
             continue
-        ri = raw_items[i]
+        ri = raw_items[raw_index]
         try:
             old = float(ri.get("calories") or 0)
         except (TypeError, ValueError):
@@ -2050,6 +2132,7 @@ def _sanitize_items(raw) -> list[dict]:
         name = str(it.get("name") or "").strip()[:120]
         nums = {k: _num(it.get(k), f"item {k}", NUM_LIMITS[k], clamp_low=True)
                 for k in ("grams", "calories", "protein", "carbs", "fat", "fiber")}
+        nums["fiber"] = min(nums["fiber"], nums["carbs"])
         if not name and nums["grams"] == 0 and nums["calories"] == 0:
             continue
         out.append({"name": name, "detail": str(it.get("detail") or "").strip()[:120],
@@ -2618,7 +2701,9 @@ def maintain_photos(dry_run: bool = False) -> dict:
 def _maybe_adapt(settings: dict, persist: bool = False, force: bool = False,
                  owner: str = "default") -> dict:
     """Run the weight->target loop when appropriate; optionally save result."""
-    if not (force or settings.get("auto_adapt", True)):
+    # `force` is only a cadence bypass. It must never override the user's
+    # explicit "do not adjust my target automatically" setting.
+    if not settings.get("auto_adapt", True):
         return {"adapted": False, "reason": "auto-adapt disabled"}
     snapshot = json.loads(json.dumps(settings))
     res = adapt_targets(db, settings, today=date.fromisoformat(today_str()),
@@ -2690,7 +2775,9 @@ class Handler(BaseHTTPRequestHandler):
         override = os.environ.get("OIDC_REDIRECT_BASE")
         if override:
             return override.rstrip("/")
-        proto = self.headers.get("X-Forwarded-Proto", "https" if hasattr(self, "request_version") else "http")
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "https" if self._is_https() else "http"
         host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "localhost"
         return f"{proto}://{host}"
 
@@ -2710,7 +2797,9 @@ class Handler(BaseHTTPRequestHandler):
     def _is_https(self) -> bool:
         if os.environ.get("OIDC_REDIRECT_BASE", "").startswith("https://"):
             return True
-        return self.headers.get("X-Forwarded-Proto", "") == "https"
+        if isinstance(getattr(self, "connection", None), ssl.SSLSocket):
+            return True
+        return self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https"
 
     def _redirect(self, location):
         self.send_response(302)
@@ -2788,9 +2877,12 @@ class Handler(BaseHTTPRequestHandler):
         if not ctype.startswith("application/json") and not any_json_type:
             return None, "Content-Type must be application/json"
         try:
-            return json.loads(raw.decode()), None
+            data = json.loads(raw.decode())
         except (ValueError, UnicodeDecodeError):
             return None, "invalid JSON body"
+        if not isinstance(data, dict) and not any_json_type:
+            return None, "JSON body must be an object"
+        return data, None
 
     def _parse_multipart(self, raw: bytes, ctype: str):
         """Minimal multipart/form-data reader.

@@ -83,6 +83,10 @@ try:
     check("login -> 302 to IdP", st == 302 and ISSUER.replace("http://","") in loc or loc.startswith(ISSUER), loc[:60])
     check("authorize has code_challenge", "code_challenge=" in loc)
     check("authorize has state+nonce", "state=" in loc and "nonce=" in loc)
+    _login_q = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+    check("plain HTTP login uses an http redirect URI",
+          (_login_q.get("redirect_uri") or [""])[0].startswith("http://"),
+          str(_login_q.get("redirect_uri")))
     setc = hd.get("Set-Cookie", "")
     m = re.search(r"macrolog_oidc_state=([^;]+)", setc)
     state_cookie = urllib.parse.unquote(m.group(1)) if m else ""

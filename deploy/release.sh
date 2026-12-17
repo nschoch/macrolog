@@ -10,9 +10,9 @@
 # not when you published. `git archive` runs export-subst on VERSION, so the
 # artifact can only ever carry the tagged commit's real tag and date.
 #
-# The artifact lands in ./dist/ ; deploy copies it to the server as
-# /opt/macrolog-new, swaps it into /opt/macrolog atomically, and restarts the
-# service. data/, .env, and .venv on the server are never touched.
+# The artifact lands in ./dist/ ; deploy unpacks it on the server and rsyncs
+# the code into /opt/macrolog in place, then restarts the service. data/,
+# .env, .venv, and tls/ are excluded from the sync and are never moved.
 set -euo pipefail
 
 TAG="${1:-}"
@@ -61,6 +61,7 @@ rm -rf /tmp/macrolog-new /tmp/macrolog-unpack
 mkdir -p /tmp/macrolog-unpack
 tar -xzf /tmp/macrolog-release.tar.gz -C /tmp/macrolog-unpack
 DIR=\$(ls /tmp/macrolog-unpack)
+rm -rf /tmp/macrolog-new
 mkdir -p /tmp/macrolog-new
 # rsync keeps server-only state (data, .env, .venv, tls) exactly like
 # provision.sh; --delete prunes code that no longer exists in the release.
@@ -75,15 +76,51 @@ rm -rf /tmp/macrolog-unpack /tmp/macrolog-release.tar.gz
 # into the deployment from the build machine's release metadata.
 cp /tmp/macrolog-release-build.json /tmp/macrolog-new/BUILD.json
 rm -f /tmp/macrolog-release-build.json
-mv /tmp/macrolog-new /tmp/macrolog-staged
-if [[ -d \$APP_DIR ]]; then mv "\$APP_DIR" "\${APP_DIR}-old-\$(date +%Y%m%d-%H%M%S)"; fi
-mv /tmp/macrolog-staged "\$APP_DIR"
+# Keep a code-only backup for rollback. Never copy data or secrets.
+BACKUP="\$(mktemp -d /tmp/macrolog-code-backup-XXXXXX)"
+rsync -a --delete \
+  --exclude 'data' --exclude '.env' --exclude '.venv' --exclude 'tls' \
+  --exclude '__pycache__' --exclude '*.pyc' \
+  --exclude '*.sqlite' --exclude '*.sqlite-wal' --exclude '*.sqlite-shm' \
+  --exclude 'backup.sqlite' \
+  "\$APP_DIR/" "\$BACKUP/"
+restore_code() {
+  systemctl stop macrolog 2>/dev/null || true
+  rsync -a --delete --checksum \
+    --exclude 'data' --exclude '.env' --exclude '.venv' --exclude 'tls' \
+    --exclude '__pycache__' --exclude '*.pyc' \
+    --exclude '*.sqlite' --exclude '*.sqlite-wal' --exclude '*.sqlite-shm' \
+    --exclude 'backup.sqlite' \
+    "\$BACKUP/" "\$APP_DIR/"
+  chown -R macrolog:macrolog "\$APP_DIR" 2>/dev/null || true
+  chmod 700 "\$APP_DIR/data" 2>/dev/null || true
+  systemctl start macrolog || true
+  echo "previous code restored from \$BACKUP"
+}
+systemctl stop macrolog 2>/dev/null || true
+# Update the code in place. data/, .env, .venv, and tls/ are excluded, so
+# they stay in the same directory and are never moved or deleted.
+if ! rsync -a --delete --checksum \
+  --exclude 'data' --exclude '.env' --exclude '.venv' --exclude 'tls' \
+  --exclude '__pycache__' --exclude '*.pyc' \
+  --exclude '*.sqlite' --exclude '*.sqlite-wal' --exclude '*.sqlite-shm' \
+  --exclude 'backup.sqlite' \
+  "/tmp/macrolog-new/" "\$APP_DIR/"; then
+  echo "code sync failed; restoring previous code (data untouched)"
+  restore_code
+  exit 1
+fi
+rm -rf /tmp/macrolog-new
 chown -R macrolog:macrolog "\$APP_DIR" 2>/dev/null || true
 chmod 700 "\$APP_DIR/data" 2>/dev/null || true
-systemctl restart macrolog
+systemctl start macrolog || true
 sleep 1
-systemctl is-active --quiet macrolog \
-  || { echo "service failed to start; previous version is kept at \${APP_DIR}-old-* — rollback: systemctl stop macrolog && rm -rf \$APP_DIR && mv \${APP_DIR}-old-* \$APP_DIR && systemctl start macrolog"; exit 1; }
+if ! systemctl is-active --quiet macrolog; then
+  echo "service failed to start; restoring previous code (data untouched)"
+  restore_code
+  exit 1
+fi
+rm -rf "\$BACKUP"
 cat "\$APP_DIR/BUILD.json" 2>/dev/null || true
 echo "deployed + restarted"
 REMOTE

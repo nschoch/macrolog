@@ -241,6 +241,39 @@ check("raw whose item list is shorter than the meal does not crash",
                                   {"name": "y", "calories": 10, "carbs": 8.6}],
                         "_raw": {"items": [{"name": "x", "calories": 10}]}}))
 
+# The calibration baseline is the normalized pre-calibration meal the user
+# saw, not the model's untouched totals. For an itemized meal the review sheet
+# shows the item sum, so that sum is the baseline.
+raw3 = {"items": [{"name": "a", "calories": 600, "protein": 20, "carbs": 100,
+                   "fat": 10, "fiber": 5}],
+        "total_calories": 1000, "total_protein": 40, "total_carbs": 150,
+        "total_fat": 30}
+meal3 = {"items": [dict(i) for i in raw3["items"]], "calories": 1000,
+         "protein": 40, "carbs": 150, "fat": 30, "_raw": raw3}
+base = server._calibration_baseline(meal3)
+check("calibration baseline uses the normalized item sum",
+      base["total_calories"] == 600 and base["total_protein"] == 20
+      and base["total_carbs"] == 100 and base["total_fat"] == 10,
+      str(base))
+
+# normalize() drops an empty-name item, so the normalized index no longer
+# matches the raw index. The repair must follow the original raw item.
+from app.vision import normalize  # noqa: E402
+
+raw4 = {"items": [{"name": "", "calories": 0},
+                  {"name": "psyllium", "calories": 10, "carbs": 8.6,
+                   "protein": 0, "fat": 0}],
+        "total_calories": 10}
+meal4 = normalize(raw4)
+meal4["_raw"] = raw4
+server._genericize_estimate(meal4)
+check("repair follows the original raw item after an empty-name item is dropped",
+      num(raw4["items"][1]["calories"]) == num(meal4["items"][0]["calories"])
+      and num(raw4["items"][0]["calories"]) == 0,
+      str([i.get("calories") for i in raw4["items"]]))
+check("the private raw index is removed before the estimate is returned",
+      all("_raw_index" not in i for i in meal4["items"]), str(meal4["items"]))
+
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

@@ -5,7 +5,7 @@
  * toggle does not flip state as expected.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1362,6 +1362,7 @@ try {
     await new Promise(r => setTimeout(r, 3000));
     out.itemsAfter = compItems.length;
     out.editingAfter = document.getElementById('review-sheet').dataset.editing;
+    out.providerLine = document.getElementById('r-prov').textContent;
     out.toast = document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent;
     out.dateKept = document.getElementById('r-date').value === (meal.date || todayISO());
     // Duplicate the saved meal through the new button, then clean both up.
@@ -1387,6 +1388,9 @@ try {
   check('rescan keeps the meal in edit mode (saves update, not duplicate)',
         rs.editingAfter === rs.wasEditing && !!rs.editingAfter, rescan);
   check('rescan repopulates the components', rs.itemsAfter >= 1 && rs.itemsBefore >= 1, rescan);
+  check('rescan of an edited meal shows the model, not Manual',
+        !/^Manual/.test(rs.providerLine || '') && /confidence/i.test(rs.providerLine || ''),
+        rs.providerLine);
   check('rescan reports back to the user', /Re-scanned/i.test(rs.toast || ''), rescan);
   check('rescan keeps the chosen date', rs.dateKept === true, rescan);
   check('rescan is hidden when there is no photo', rs.hiddenForText === true, rescan);
@@ -1801,6 +1805,336 @@ try {
   check('provider disable persists to the server',
         po.saved.some(x => x[0] === 'stub' && x[2] === false), prov);
   }
+
+  // ---- Regression: editing a no-component meal keeps its fiber -----------
+  const fiberEdit = await evalJson(`(async () => {
+    viewDate = '';
+    document.querySelector('button[data-view="today"]').click();
+    const saved = await api('meals', { method: 'POST', body: JSON.stringify({
+      description: 'fiber edit probe', calories: 200, protein: 10, carbs: 20,
+      fat: 5, fiber: 7, source: 'manual' }) });
+    await refresh();
+    const row = document.querySelector('.meal[data-id="' + saved.id + '"]');
+    row.querySelector('[data-act="edit"]').click();
+    await new Promise(r => setTimeout(r, 250));
+    const out = { openedFiber: document.getElementById('r-fib').value,
+                  openedSummary: document.getElementById('r-total-shown').textContent };
+    const f = document.getElementById('r-fib');
+    f.value = '9'; f.dispatchEvent(new Event('input', { bubbles: true }));
+    out.editedSummary = document.getElementById('r-total-shown').textContent;
+    document.getElementById('btn-save-review').click();
+    for (let i = 0; i < 60; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      const st = await api('state');
+      const m = st.meals.find(x => x.id === saved.id);
+      if (m && m.fiber === 9) { out.savedFiber = m.fiber; break; }
+    }
+    await api('meals/' + saved.id, { method: 'DELETE' });
+    await refresh();
+    return JSON.stringify(out);
+  })()`);
+  const fe = JSON.parse(fiberEdit);
+  check('editing a no-component meal loads its saved fiber',
+        fe.openedFiber === '7' && /fiber\s*7/.test(fe.openedSummary || ''), fiberEdit);
+  check('manual fiber edits update the summary and save',
+        /fiber\s*9/.test(fe.editedSummary || '') && fe.savedFiber === 9, fiberEdit);
+
+  // ---- Regression: deleting every component clears rows, keeps manual totals
+  const clearAll = await evalJson(`(async () => {
+    viewDate = '';
+    document.querySelector('button[data-view="today"]').click();
+    const saved = await api('meals', { method: 'POST', body: JSON.stringify({
+      description: 'clear components probe', calories: 300, protein: 20, carbs: 30,
+      fat: 10, fiber: 4, items: [
+        { name: 'one', grams: 100, calories: 150, protein: 10, carbs: 15, fat: 5, fiber: 2 },
+        { name: 'two', grams: 100, calories: 150, protein: 10, carbs: 15, fat: 5, fiber: 2 }
+      ] }) });
+    await refresh();
+    const row = document.querySelector('.meal[data-id="' + saved.id + '"]');
+    row.querySelector('[data-act="edit"]').click();
+    await new Promise(r => setTimeout(r, 250));
+    const out = { before: compItems.length,
+                  totalsReadonlyWithComps: document.getElementById('r-cal').readOnly };
+    while (compItems.length) document.querySelector('#r-items [data-del]').click();
+    out.after = compItems.length;
+    out.totalsReadonlyAfter = document.getElementById('r-cal').readOnly;
+    out.totalsVisible = getComputedStyle(document.getElementById('r-totals-wrap')).display !== 'none';
+    const set = (id, v) => { const el = document.getElementById(id); el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('r-cal', '150'); set('r-pro', '10'); set('r-car', '20'); set('r-fat', '5'); set('r-fib', '3');
+    out.summary = document.getElementById('r-total-shown').textContent;
+    document.getElementById('btn-save-review').click();
+    for (let i = 0; i < 60; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      const st = await api('state');
+      const m = st.meals.find(x => x.id === saved.id);
+      if (m && (m.items || []).length === 0) { out.saved = m; break; }
+    }
+    await api('meals/' + saved.id, { method: 'DELETE' });
+    await refresh();
+    return JSON.stringify(out);
+  })()`);
+  const ca = JSON.parse(clearAll);
+  check('component totals are read-only while components exist',
+        ca.before === 2 && ca.totalsReadonlyWithComps === true, clearAll);
+  check('deleting every component leaves editable manual totals',
+        ca.after === 0 && ca.totalsReadonlyAfter === false && ca.totalsVisible === true,
+        clearAll);
+  check('manual totals summary follows the inputs',
+        /150 kcal/.test(ca.summary || '') && /P10/.test(ca.summary || '')
+        && /C20/.test(ca.summary || '') && /F5/.test(ca.summary || '')
+        && /fiber\s*3/.test(ca.summary || ''), clearAll);
+  check('saving after deleting all components clears the rows and keeps totals',
+        ca.saved && (ca.saved.items || []).length === 0 && ca.saved.calories === 150
+        && ca.saved.fiber === 3, clearAll);
+
+  // ---- Regression: manual totals summary (no components) ----------------
+  const manualSummary = await evalJson(`(() => {
+    openReview({ estimate: { description: 'manual summary probe', calories: 100,
+      protein: 10, carbs: 20, fat: 5, fiber: 2, items: [] } });
+    const out = { initial: document.getElementById('r-total-shown').textContent,
+      readonly: document.getElementById('r-cal').readOnly };
+    const set = (id, v) => { const el = document.getElementById(id); el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('r-cal', '250'); set('r-pro', '20'); set('r-car', '30'); set('r-fat', '10'); set('r-fib', '4');
+    out.after = document.getElementById('r-total-shown').textContent;
+    closeSheets();
+    return JSON.stringify(out);
+  })()`);
+  const ms = JSON.parse(manualSummary);
+  check('manual totals summary starts from the opened fields',
+        /100 kcal/.test(ms.initial || '') && /fiber\s*2/.test(ms.initial || '')
+        && ms.readonly === false, manualSummary);
+  check('manual totals summary updates as fields are typed',
+        /250 kcal/.test(ms.after || '') && /P20/.test(ms.after || '')
+        && /C30/.test(ms.after || '') && /F10/.test(ms.after || '')
+        && /fiber\s*4/.test(ms.after || ''), manualSummary);
+
+  // ---- Regression: fixed mode shows the active target, not the proposal --
+  const fixedMode = await evalJson(`(() => {
+    const keep = state;
+    state = JSON.parse(JSON.stringify(keep));
+    state.settings.auto_adapt = false;
+    state.settings.calorie_target_locked = false;
+    state.target_detail = { target: 2222, auto_target: 1111, hint: 'fixed hint',
+      auto_hint: 'auto hint', lines: ['fixed line'], auto_lines: ['auto line'] };
+    renderTargetField();
+    const out = { placeholder: document.getElementById('s-target').placeholder,
+      hint: document.getElementById('s-target-hint').textContent,
+      label: document.getElementById('btn-unlock').textContent.trim(),
+      calc: document.getElementById('s-target-calc-list').textContent };
+    state = keep;
+    renderTargetField();
+    return JSON.stringify(out);
+  })()`);
+  const fm = JSON.parse(fixedMode);
+  check('fixed mode shows the active target, not the auto proposal',
+        fm.placeholder === '2,222' && fm.hint === 'fixed hint'
+        && fm.label === 'fixed' && /fixed line/.test(fm.calc || ''), fixedMode);
+
+  // ---- Regression: a new blank component starts with editable macros -----
+  const newComp = await evalJson(`(() => {
+    openReview({ estimate: { description: 'blank component probe', calories: 0,
+      protein: 0, carbs: 0, fat: 0, items: [] } });
+    document.getElementById('btn-add-item').click();
+    const out = { manual: compItems[0]._manual === true,
+      mode: document.querySelector('[data-mode="0"]').textContent.trim(),
+      kcalReadonly: document.querySelector('.item-row input[data-f="calories"]').readOnly };
+    closeSheets();
+    return JSON.stringify(out);
+  })()`);
+  const nc = JSON.parse(newComp);
+  check('a new blank component starts with editable macros',
+        nc.manual === true && nc.mode === 'manual' && nc.kcalReadonly === false, newComp);
+
+  // ---- Regression: "Choose different photo" opens the file picker --------
+  const recrop = await evalJson(`(() => {
+    const fi = document.getElementById('file-input');
+    const orig = fi.click; let clicked = false;
+    fi.click = () => { clicked = true; };
+    openReview({ estimate: { description: 'recrop probe', calories: 100,
+      protein: 5, carbs: 10, fat: 4, items: [] },
+      previewUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' });
+    const btn = document.getElementById('btn-recrop');
+    const visible = getComputedStyle(btn.closest('.photo-actions')).display !== 'none';
+    btn.click();
+    fi.click = orig;
+    closeSheets();
+    return JSON.stringify({ visible, clicked });
+  })()`);
+  const rc = JSON.parse(recrop);
+  check('Choose different photo opens the file picker', rc.visible && rc.clicked, recrop);
+
+  // ---- Regression: photo selection enforces the total request budget -----
+  const photoBudget = await evalJson(`(async () => {
+    clearStaged();
+    stagedPhotos = [{ blob: { size: 10 * 1024 * 1024 }, url: 'blob:probe' }];
+    const ok = await stageFile({ size: 9 * 1024 * 1024 });
+    const out = { ok, count: stagedPhotos.length,
+      toast: document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent };
+    clearStaged();
+    return JSON.stringify(out);
+  })()`);
+  const pb = JSON.parse(photoBudget);
+  check('photo selection enforces the total request budget',
+        pb.ok === false && pb.count === 1 && /18MB/.test(pb.toast || ''), photoBudget);
+
+  // ---- Regression: manual entry resets the previous fiber value ----------
+  const manualReset = await evalJson(`(() => {
+    document.getElementById('btn-enter-values').click();
+    document.getElementById('m-fib').value = '9';
+    closeSheets();
+    document.getElementById('btn-enter-values').click();
+    const out = document.getElementById('m-fib').value;
+    closeSheets();
+    return out;
+  })()`);
+  check('manual entry resets the previous fiber value', manualReset === '', manualReset);
+
+  // ---- Regression: changing units keeps unsaved settings edits -----------
+  const unitPreserve = await evalJson(`(async () => {
+    document.querySelector('button[data-view="settings"]').click();
+    await new Promise(r => setTimeout(r, 300));
+    const age = document.getElementById('s-age');
+    const units = document.getElementById('s-units');
+    const originalUnits = units.value;
+    const originalAge = age.value;
+    const targetUnits = originalUnits === 'imperial' ? 'metric' : 'imperial';
+    age.value = '44';
+    units.value = targetUnits;
+    units.dispatchEvent(new Event('change', { bubbles: true }));
+    const out = { age: age.value, units: units.value,
+      heightVisible: !document.getElementById('height-imperial-field').hidden };
+    // Simulate the refresh that provider save/reorder and target unlock do:
+    // the server still has the old units, but the form must keep the local
+    // unit choice and its labels/steps.
+    await refresh();
+    out.afterRefresh = {
+      age: document.getElementById('s-age').value,
+      units: document.getElementById('s-units').value,
+      heightVisible: !document.getElementById('height-imperial-field').hidden,
+      rateLabel: document.getElementById('s-rate-label').firstChild.textContent,
+      proteinLabel: document.getElementById('s-protein-label').textContent,
+      rateStep: document.getElementById('s-rate').step,
+      proteinStep: document.getElementById('s-protein').step,
+    };
+    units.value = originalUnits;
+    units.dispatchEvent(new Event('change', { bubbles: true }));
+    age.value = originalAge;
+    return JSON.stringify(out);
+  })()`);
+  const up = JSON.parse(unitPreserve);
+  check('changing units keeps unsaved settings edits',
+        up.age === '44' && up.heightVisible === (up.units === 'imperial'), unitPreserve);
+  check('unit labels and steps survive a refresh with unsaved units',
+        up.afterRefresh.age === '44' && up.afterRefresh.units === up.units
+        && up.afterRefresh.heightVisible === (up.units === 'imperial')
+        && up.afterRefresh.rateLabel === (up.units === 'imperial' ? 'Weekly change (lb)' : 'Weekly change (kg)')
+        && up.afterRefresh.proteinLabel === (up.units === 'imperial' ? 'Protein (g per lb)' : 'Protein (g per kg)')
+        && up.afterRefresh.rateStep === (up.units === 'imperial' ? '0.2' : '0.05')
+        && up.afterRefresh.proteinStep === (up.units === 'imperial' ? '0.02' : '0.1'),
+        unitPreserve);
+
+  // ---- Regression: sheets are modal dialogs with focus management --------
+  const dialog = await evalJson(`(async () => {
+    const opener = document.getElementById('btn-add-meal-fab');
+    opener.focus();
+    opener.click();
+    await new Promise(r => setTimeout(r, 150));
+    const sheet = document.getElementById('add-sheet');
+    const out = { role: sheet.getAttribute('role'), modal: sheet.getAttribute('aria-modal'),
+      labelled: sheet.getAttribute('aria-labelledby'),
+      focusInside: sheet.contains(document.activeElement),
+      backgroundInert: document.getElementById('main').inert === true };
+    const panel = sheet.querySelector('.sheet');
+    const items = sheetFocusable(panel);
+    items[items.length - 1].focus();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    out.tabWrapped = document.activeElement === items[0];
+    items[0].focus();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }));
+    out.shiftTabWrapped = document.activeElement === items[items.length - 1];
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    out.closed = sheet.hidden;
+    out.focusRestored = document.activeElement === opener;
+    out.backgroundInertAfter = document.getElementById('main').inert === true;
+    return JSON.stringify(out);
+  })()`);
+  const dg = JSON.parse(dialog);
+  check('sheets are modal dialogs with focus moved inside',
+        dg.role === 'dialog' && dg.modal === 'true' && dg.labelled === 'add-sheet-title'
+        && dg.focusInside === true && dg.backgroundInert === true, dialog);
+  check('Tab is trapped inside the open sheet',
+        dg.tabWrapped === true && dg.shiftTabWrapped === true, dialog);
+  check('Escape closes the sheet and restores focus',
+        dg.closed === true && dg.focusRestored === true && dg.backgroundInertAfter === false,
+        dialog);
+
+  // ---- Regression: the hidden date input is not a tab stop, but the date
+  // title is a keyboard path to the same native picker ---------------------
+  const dateKeyboard = await evalJson(`(() => {
+    const pick = document.getElementById('day-pick');
+    const title = document.getElementById('day-title');
+    const orig = pick.showPicker;
+    let opened = 0;
+    pick.showPicker = () => { opened++; };
+    title.focus();
+    title.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    title.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    pick.showPicker = orig;
+    return JSON.stringify({ pickTab: pick.tabIndex, titleTab: title.tabIndex,
+      role: title.getAttribute('role'), opened });
+  })()`);
+  const dk = JSON.parse(dateKeyboard);
+  check('the hidden date input is not a tab stop, but the date title is',
+        dk.pickTab === -1 && dk.titleTab === 0 && dk.role === 'button', dateKeyboard);
+  check('Enter/Space on the date title opens the date picker',
+        dk.opened === 2, dateKeyboard);
+
+  // ---- Regression: calibration scales fiber and clamps it to carbs -------
+  const calFiber = await evalJson(`(() => {
+    const out = calibrateEstimate({ calories: 100, protein: 10, carbs: 10, fat: 5, fiber: 20,
+      items: [{ name: 'x', grams: 100, calories: 100, protein: 10, carbs: 10, fat: 5, fiber: 20 }] },
+      { mult: 1.5 });
+    return JSON.stringify({ totalFiber: out.fiber, totalCarbs: out.carbs,
+      itemFiber: out.items[0].fiber, itemCarbs: out.items[0].carbs });
+  })()`);
+  const calf = JSON.parse(calFiber);
+  check('calibration scales fiber and clamps it to carbs',
+        calf.totalFiber === 15 && calf.totalCarbs === 15 && calf.itemFiber === 15
+        && calf.itemCarbs === 15, calFiber);
+
+  // ---- Regression: remaining mode shows macro overage --------------------
+  const overage = await evalJson(`(() => {
+    const keep = state;
+    state = JSON.parse(JSON.stringify(keep));
+    state.consumed = { calories: 500, protein: 200, carbs: 300, fat: 100, fiber: 10 };
+    state.targets = { calories: 2000, protein: 100, carbs: 200, fat: 50, fiber: 20 };
+    localStorage.setItem('ml_macro_mode', 'remaining');
+    renderToday(state);
+    const vals = [...document.querySelectorAll('.macro-val')].map(e => e.textContent);
+    state = keep;
+    renderToday(state);
+    return JSON.stringify(vals);
+  })()`);
+  check('remaining mode shows macro overage instead of clamping to zero',
+        /over/.test(overage) && !/"0of/.test(overage), overage);
+
+  // ---- Regression: pinch zoom is not disabled ----------------------------
+  const viewport = await evalJson(`document.querySelector('meta[name="viewport"]').content`);
+  check('pinch zoom is not disabled', !/maximum-scale|user-scalable\s*=\s*no/.test(viewport), viewport);
+
+  // The service worker is stubbed out for this run, so guard its redirect
+  // handling statically: a signed-out '/' redirect must never be cached as '/'.
+  const swSrc = readFileSync(new URL('../static/sw.js', import.meta.url), 'utf8');
+  check('service worker refuses to cache redirected responses',
+        /!res\.redirected/.test(swSrc) && /res\.type === 'basic'/.test(swSrc), 'sw.js');
+  const shellLine = (swSrc.match(/const SHELL = \[[^\]]*\]/) || [''])[0];
+  check('service worker precaches the app shell assets',
+        /'\/app\.js'/.test(shellLine) && /'\/app\.css'/.test(shellLine), shellLine);
+  check('service worker offline fallback ignores asset version queries',
+        /caches\.match\(e\.request, \{ ignoreSearch: true \}\)/.test(swSrc), 'sw.js');
 
   // ---- Trend view must actually paint (regression: prepCanvas returned `h`
   // while callers destructured `hh`, leaving every y-coordinate NaN so both

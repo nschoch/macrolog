@@ -16,7 +16,7 @@ sys.path.insert(0, ROOT)
 from app.adaptive import (weight_trend, adapt_targets, bmr_from_formula,
                           food_group, record_correction, apply_calibration,
                           calibration_multipliers, prediction_from_raw,
-                          accuracy_summary,
+                          accuracy_summary, macronutrient_targets,
                           CALORIE_TOLERANCE_KCAL)  # noqa: E402
 from app.database import Database  # noqa: E402
 
@@ -35,14 +35,19 @@ def make_db():
     return work, Database(os.path.join(work, "macrolog.sqlite"))
 
 
-def add_day(db, day, weight, calories=2000, owner=OWNER):
+def add_meal_only(db, day, calories=2000, owner=OWNER):
     ts = int(time.time())
-    db.set_weight(day.isoformat(), ts, weight, owner)
     db.add_meal(date=day.isoformat(), ts=ts, kind="lunch",
                 description="test meal", calories=calories, protein=100,
                 carbs=200, fat=60, fiber=20, confidence=0.8,
                 photo_path=None, source="manual", provider="test",
                 model="test", raw_json="{}", owner=owner)
+
+
+def add_day(db, day, weight, calories=2000, owner=OWNER):
+    ts = int(time.time())
+    db.set_weight(day.isoformat(), ts, weight, owner)
+    add_meal_only(db, day, calories, owner)
 
 
 def base_settings(today=TODAY, target=2400):
@@ -87,6 +92,9 @@ def run_group():
         ("oatmeal", "starch"),
         ("scrambled eggs", "protein_plain"),
         ("brussels sprouts", "produce"),
+        ("peanut butter", "oily_plant"),
+        ("peanut", "oily_plant"),
+        ("peas", "produce"),
         # untouched classics:
         ("chicken breast and rice", "protein_plain"),
         ("greek yogurt", "protein_plain"),
@@ -487,6 +495,49 @@ def main():
               abs(r.get("delta", 0)) <= 150, str(r.get("delta")))
     finally:
         db.close(); shutil.rmtree(work, ignore_errors=True)
+
+    # 7. Intake must use the same dates as the weight slope, not "today".
+    work, db = make_db()
+    try:
+        for i in range(15):
+            add_day(db, TODAY - timedelta(days=20 - i), 80.0, 2000)
+        for i in range(5):
+            add_meal_only(db, TODAY - timedelta(days=5 - i), 3000)
+        s = base_settings()
+        s["start_date"] = (TODAY - timedelta(days=20)).isoformat()
+        r = adapt_targets(db, s, today=TODAY, owner=OWNER)
+        check("intake window ends at the latest weigh-in",
+              r.get("logged_avg") is not None
+              and abs(r["logged_avg"] - 2000) < 1, str(r.get("logged_avg")))
+        check("intake coverage is capped at 1.0",
+              (r.get("intake_coverage") or 0) <= 1.0,
+              str(r.get("intake_coverage")))
+    finally:
+        db.close(); shutil.rmtree(work, ignore_errors=True)
+
+    # 8. A stale latest weigh-in must hold instead of driving today's target.
+    work, db = make_db()
+    try:
+        for i in range(15):
+            add_day(db, TODAY - timedelta(days=22 - i), 80.0, 2000)
+        s = base_settings()
+        s["start_date"] = (TODAY - timedelta(days=22)).isoformat()
+        r = adapt_targets(db, s, today=TODAY, owner=OWNER)
+        check("stale latest weigh-in holds the target",
+              r.get("adjusted") is False and "days old" in str(r.get("reason")),
+              str(r.get("reason")))
+    finally:
+        db.close(); shutil.rmtree(work, ignore_errors=True)
+
+    # 9. Macro targets must fit inside the calorie target even for a very
+    # heavy user with a low target.
+    s = base_settings()
+    s["protein_g_per_kg"] = 1.8
+    s["fat_calorie_pct"] = 0.25
+    m = macronutrient_targets(1000, {**s, "_current_weight_kg": 150})
+    total = m["protein"] * 4 + m["carbs"] * 4 + m["fat"] * 9
+    check("macro targets never exceed the calorie target",
+          total <= 1000 + 1, f"{m} -> {total} kcal")
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

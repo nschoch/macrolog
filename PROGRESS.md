@@ -229,7 +229,7 @@ Two sessions of review + a second-model cross-review produced this batch. **Noth
 **Version stamp in the UI (commit 9330373, pushed; CI green):**
 - Settings ends with e.g. **"Version 1.2.3 · published Nov 30, 2026"** (dev checkouts: "Version a92b717 · development build"). `/api/state` carries `build {version, released, commit?, source}`.
 - `VERSION` file = release stamp; `.gitattributes` marks it `export-subst` so `git archive` bakes the tag into release artifacts (verified: test tag → `version: v9.9.9-test`). git export-subst has **no date keyword** (`%(ci)` is a reflog action, `%(commits:short)` counts commits — both dead ends), so the publish date lives in `BUILD.json`, which `deploy/release.sh` copies into the deployment; a dirty-tree rsync can forge neither.
-- `deploy/release.sh`: tag → `dist/<tag>.tar.gz` (`git archive`) → scp → rsync into `/opt/macrolog` (keeps `data/`, `.env`, `.venv`, `tls/`) + `BUILD.json` → restart; failed start keeps the previous dir for rollback. `--no-deploy` = artifact only. Not run against the live host.
+- `deploy/release.sh`: tag → `dist/<tag>.tar.gz` (`git archive`) → scp → rsync into `/opt/macrolog` (keeps `data/`, `.env`, `.venv`, `tls/`) + `BUILD.json` → restart; failed start restores the previous code from a code-only backup. `--no-deploy` = artifact only. Not run against the live host.
 - The old Settings "Build <asset-mtime>" line is replaced by the version line (kept as fallback for old shells). api_test 228 → 232. Full suite green; README documents the release flow.
 
 **v1.0.0 published to the LXC (2026-12-01 17:32 UTC):** tag `v1.0.0` → `git archive` (export-subst stamp + `BUILD.json` written build-side) → scp → `cp -a` swap into `/opt/macrolog` preserving `data/`, `.env`, `.venv`/system-interpreter reality → restart. Live verified: `/healthz` 200 from outside, `https://foodlogger.theschochs.com` serving, Pillow importable (system python3), settings/data intact. Notes: the host has **no rsync** (deploy must use tar/cp swaps, not rsync), **no curl** on the host (verify from outside), and its **SSH host key changed** this session (connected with accept-new; `~/.ssh/known_hosts` is not writable from this sandbox — worth re-checking the key and pinning it on the Mac). Old release dir removed after health check. Settings on the live site now shows "Version 1.0.0 · published Dec 1, 2026".
@@ -827,3 +827,41 @@ a rule that endangers sunfiber); calibration is now *quiet* rather than wrong an
 needs new model-sourced corrections to rebuild real multipliers; and the recurring
 pkill pattern that keeps killing the test server mid-run (the suite's
 "not an empty throwaway server" guard has now caught it three times -- keep it).
+
+## Review fixes (2026-12-16)
+
+- Backend fixes applied: adaptive intake window now uses the same dates as the
+  weight slope and holds on a stale latest weigh-in; intake coverage is capped
+  at 1.0; macro targets fit the calorie target; calibration baseline is the
+  normalized item sum, not raw model totals; `raw_json` is stored in full;
+  repairs follow the original raw item index; fiber is clamped to carbs and
+  scales during calibration; JSON export includes items and `raw_json`; Jev
+  crosscheck uses the correct settings variable; provider keys do not follow a
+  changed base URL; HTTPS detection checks real TLS and proxy headers; provider
+  reads are bounded; weight units are validated; future weights are excluded
+  from current views; non-object JSON returns 400; PATCH date responses
+  summarize the new date; Gemini 405 fallback is live; food canonicalization
+  handles fractions and hyphenated phrases; strict-mode data ownership is fixed.
+- Frontend fixes applied: fiber is preserved when editing a no-component meal;
+  clearing all components sends `items: []` and keeps manual totals; the
+  manual-total summary follows the inputs and component totals are read-only;
+  new blank components start manual; "Choose different photo" is wired; the
+  photo budget covers the whole request; manual entry resets fiber; settings
+  edits survive unit changes and in-place refreshes; fixed mode shows the
+  active target; the adaptive countdown uses the real gates; sheets are modal
+  dialogs with focus entry, a Tab trap, Escape close, focus restore, and an
+  inert background; pinch zoom is enabled; the hidden date input is out of the
+  tab order while the date title is keyboard-activatable; calibration scales
+  and clamps fiber; remaining mode shows overage; refresh requests are
+  sequenced; carbs clamping syncs the fiber input; accessibility labels and
+  live regions were added; the service worker skips redirect caching,
+  precaches app assets, and matches versioned assets with `ignoreSearch`.
+- Final tests: adaptive 64, foods 43, estimate_repair 58, API 247, providers
+  55, Jev 21, schema 10, photos 11, auth_state 10, auth 52, auth_race 7, icons
+  63, appjs_guard 11, release_script 25, browser 215 ok / 0 FAIL, add-food
+  flow verified, scope scan 0 findings.
+- Deployment note: the active manual tar extract-over procedure keeps
+  `/opt/macrolog/data`. `deploy/release.sh` now updates code in place with
+  rsync, excluding `data/`, `.env`, `.venv`, and `tls/`, and keeps a code-only
+  backup for rollback. Simulated success and rollback paths locally; data and
+  directory inodes stayed in place.

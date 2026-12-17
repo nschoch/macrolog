@@ -77,7 +77,9 @@ fi
 if [[ "${MACROLOG_STRICT:-0}" == "1" ]]; then
   log "STRICT mode: root-owned code, sandbox drop-in"
   chown -R root:root "$APP_DIR"
-  chown "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/data"
+  # The database, WAL files, photos, and session key all live under data/ and
+  # must remain writable by the service user after the root chown above.
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/data"
   chown root:"$SERVICE_USER" "$APP_DIR/.env" 2>/dev/null || true
   chmod 640 "$APP_DIR/.env" 2>/dev/null || true
   chmod 700 "$APP_DIR/data"
@@ -111,8 +113,13 @@ sed -e "s#^ExecStart=.*#ExecStart=$PYBIN $APP_DIR/server.py#" \
 if [[ ! -f "$APP_DIR/.env" ]]; then
   log "Creating $APP_DIR/.env from template (optional provider keys)"
   cp "$SRC_DIR/.env.example" "$APP_DIR/.env"
-  chown "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/.env"
-  chmod 600 "$APP_DIR/.env"
+  if [[ "${MACROLOG_STRICT:-0}" == "1" ]]; then
+    chown root:"$SERVICE_USER" "$APP_DIR/.env"
+    chmod 640 "$APP_DIR/.env"
+  else
+    chown "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/.env"
+    chmod 600 "$APP_DIR/.env"
+  fi
   warn "No provider key yet. Add one per user in Settings -> AI provider after sign-in,"
   warn "or put a fallback in $APP_DIR/.env (e.g. OPENROUTER_API_KEY), then:"
   warn "  systemctl restart macrolog"

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
 <meta name="color-scheme" content="dark">
 <meta name="app-build" content="__APP_BUILD__">
@@ -68,10 +68,10 @@
 </svg>
 <header class="topbar">
   <div class="brand">MacroLog</div>
-  <nav class="tabs" id="tabs">
-    <button data-view="today" class="active">Today</button>
-    <button data-view="trend">Trend</button>
-    <button data-view="settings">Settings</button>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Views">
+    <button data-view="today" class="active" role="tab" aria-selected="true">Today</button>
+    <button data-view="trend" role="tab" aria-selected="false">Trend</button>
+    <button data-view="settings" role="tab" aria-selected="false">Settings</button>
   </nav>
   <a class="user-chip" id="user-chip" href="/auth/logout" hidden title="Sign out"></a>
 </header>
@@ -81,9 +81,9 @@
   <section id="view-today" class="view active">
     <div class="day-nav">
       <button class="ghost tiny" id="btn-day-prev" aria-label="Previous day">&#8249;</button>
-      <h2 id="day-title">Today</h2>
+      <h2 id="day-title" role="button" tabindex="0" title="Change date">Today</h2>
       <button class="ghost tiny" id="btn-day-next" aria-label="Next day">&#8250;</button>
-      <input type="date" id="day-pick" aria-label="Jump to date">
+      <input type="date" id="day-pick" aria-label="Jump to date" tabindex="-1">
     </div>
 
     <div class="rings">
@@ -98,8 +98,8 @@
     </div>
 
     <div class="seg" id="macro-mode" role="group" aria-label="Show consumed or remaining">
-      <button data-mode="consumed">Consumed</button>
-      <button data-mode="remaining">Remaining</button>
+      <button data-mode="consumed" aria-pressed="false">Consumed</button>
+      <button data-mode="remaining" aria-pressed="true">Remaining</button>
     </div>
 
     <div class="macro-row" id="macro-row"></div>
@@ -275,7 +275,8 @@
 <input type="file" id="file-input-cam" accept="image/*" capture="environment" hidden>
 
 <!-- ======================= AI PROVIDER SHEET ======================== -->
-<div class="sheet-backdrop" id="provider-sheet" hidden>
+<div class="sheet-backdrop" id="provider-sheet" role="dialog" aria-modal="true"
+  aria-labelledby="prov-sheet-title" hidden>
   <div class="sheet">
     <div class="sheet-grab" title="Drag down or tap to close"></div>
     <h3 id="prov-sheet-title">Add provider</h3>
@@ -331,7 +332,8 @@
 </div>
 
 <!-- ======================= UNIFIED ADD-FOOD SHEET =================== -->
-<div class="sheet-backdrop" id="add-sheet" hidden>
+<div class="sheet-backdrop" id="add-sheet" role="dialog" aria-modal="true"
+  aria-labelledby="add-sheet-title" hidden>
   <div class="sheet">
     <div class="sheet-grab" title="Drag down or tap to close"></div>
     <h3 id="add-sheet-title">Add food</h3>
@@ -368,13 +370,14 @@
 </div>
 
 <!-- ======================= ESTIMATE REVIEW SHEET ===================== -->
-<div class="sheet-backdrop" id="review-sheet" hidden>
+<div class="sheet-backdrop" id="review-sheet" role="dialog" aria-modal="true"
+  aria-labelledby="review-title" hidden>
   <div class="sheet sheet-review">
     <div class="sheet-grab" title="Drag down or tap to close"></div>
     <!-- Body scrolls; the Cancel/Save row below stays pinned so saving a long
          component list never needs a scroll to the bottom. -->
     <div class="sheet-scroll" id="review-scroll">
-    <h3>Does this look right?</h3>
+    <h3 id="review-title">Does this look right?</h3>
     <p class="hint">Fix anything wrong — your corrections teach the estimator. Editing later also trains it.</p>
     <p class="scope-banner" id="r-scope" hidden></p>
     <p class="pill warn" id="r-warn" hidden></p>
@@ -441,10 +444,11 @@
 </div>
 
 <!-- ======================= COPY GROUP TO DAY ======================== -->
-<div class="sheet-backdrop" id="copy-group-sheet" hidden>
+<div class="sheet-backdrop" id="copy-group-sheet" role="dialog" aria-modal="true"
+  aria-labelledby="copy-title" hidden>
   <div class="sheet">
     <div class="sheet-grab" title="Drag down or tap to close"></div>
-    <h3>Copy to another day</h3>
+    <h3 id="copy-title">Copy to another day</h3>
     <p class="hint" id="copy-group-hint"></p>
     <label class="fld">Copy to
       <input id="copy-date" type="date">
@@ -460,7 +464,8 @@
   </div>
 </div>
 
-<div class="sheet-backdrop" id="manual-sheet" hidden>
+<div class="sheet-backdrop" id="manual-sheet" role="dialog" aria-modal="true"
+  aria-labelledby="manual-title" hidden>
   <div class="sheet">
     <div class="sheet-grab" title="Drag down or tap to close"></div>
     <h3 id="manual-title">Log manually</h3>
@@ -481,10 +486,11 @@
 </div>
 
 <!-- ===================== APPLE HEALTH GUIDE SHEET ==================== -->
-<div class="sheet-backdrop" id="health-guide-sheet" hidden>
+<div class="sheet-backdrop" id="health-guide-sheet" role="dialog" aria-modal="true"
+  aria-labelledby="health-guide-title" hidden>
   <div class="sheet">
     <div class="sheet-grab" title="Drag down or tap to close"></div>
-    <h3>Set up Apple Health</h3>
+    <h3 id="health-guide-title">Set up Apple Health</h3>
     <p class="hint">The app prepares the data; an iOS Shortcut writes it to
       Health. One Shortcut handles both today and any missed days.</p>
     <ol class="health-steps">
@@ -524,8 +530,8 @@
   <button id="btn-weight" class="primary small">Log</button>
 </div>
 
-<div class="toast" id="toast" hidden></div>
-<div class="loading" id="loading" hidden><div class="spinner"></div><span id="loading-text">Analyzing photo…</span></div>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+<div class="loading" id="loading" role="status" aria-live="polite" aria-atomic="true" hidden><div class="spinner"></div><span id="loading-text">Analyzing photo…</span></div>
 
 <script src="/app.js"></script>
 </body>

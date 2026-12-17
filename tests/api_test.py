@@ -346,6 +346,12 @@ tr = ar.get("trend", {})
 check("weight trend reliable after 21 days", tr.get("reliable") is True, str(tr))
 check("slope near -1.5 kg/wk", tr.get("slope_kg_per_week") and abs(tr["slope_kg_per_week"] + 1.5) < 0.5, str(tr.get("slope_kg_per_week")))
 check("adapt produced target", isinstance(ar.get("target"), int), str(ar.get("reason")))
+req("/api/settings", "PUT", {"auto_adapt": False})
+st, ar_off = req("/api/adapt", "POST", {})
+check("force adapt respects auto_adapt off",
+      ar_off.get("adapted") is False and "disabled" in str(ar_off.get("reason")),
+      str(ar_off)[:160])
+req("/api/settings", "PUT", {"auto_adapt": True})
 
 # 7. exercise credit
 st, ex = req("/api/exercise", "POST", {"name": "run", "calories": 400})
@@ -415,10 +421,32 @@ st, pv3 = req("/api/settings")
 provs3 = (pv3.get("settings") or {}).get("providers") or []
 check("saving body settings keeps the provider chain",
       len(provs3) == 2 and provs3[0].get("has_key") is True, str(provs3)[:160])
+st, pv4 = req("/api/settings", "PUT", {"providers": [
+    {"kind": "stub"},
+    {"kind": "custom", "model": "m", "base_url": "https://example.com/v1",
+     "api_key": SECRET},
+]})
+custom = next((p for p in (pv4.get("settings") or {}).get("providers", [])
+               if p.get("kind") == "custom"), {})
+st, pv5 = req("/api/settings", "PUT", {"providers": [
+    {"kind": "stub"},
+    {"id": custom.get("id"), "kind": "custom", "model": "m",
+     "base_url": "https://other.example/v1"},
+]})
+custom2 = next((p for p in (pv5.get("settings") or {}).get("providers", [])
+                if p.get("kind") == "custom"), {})
+check("changing base URL does not carry saved key",
+      custom2.get("has_key") is False, str(custom2)[:160])
 
 # 9. export
 st, xp = req("/api/export")
 check("export has meals", st == 200 and len(xp.get("meals", [])) >= 1, str(st))
+check("export includes meal components",
+      any(m.get("items") for m in xp.get("meals", [])),
+      str([len(m.get("items") or []) for m in xp.get("meals", [])][:5]))
+check("export includes raw estimate payload",
+      any("raw_json" in m for m in xp.get("meals", [])),
+      str([sorted(m.keys()) for m in xp.get("meals", [])][:1])[:160])
 check("export carries no api keys", "api_key" not in json.dumps(xp).lower())
 check("export does not carry the saved key value", SECRET not in json.dumps(xp))
 check("export omits connections shared by other users",
@@ -467,9 +495,29 @@ check("component edit recomputes total", abs(new_saved.get("calories", 0) - (560
       str(new_saved.get("calories")))
 check("edited grams stored", any(i["grams"] == 160 for i in new_saved.get("items", [])), str(new_saved.get("items")))
 
+# Clearing every component must remove the rows without zeroing flat totals
+# supplied in the same PATCH (the review sheet's manual-total path).
+st, cm = req("/api/meals", "POST", {
+    "description": "clear components probe",
+    "items": [{"name": "a", "calories": 100, "carbs": 10},
+              {"name": "b", "calories": 200, "carbs": 20}]})
+cmid = (cm or {}).get("id")
+if cmid:
+    st, cu = req(f"/api/meals/{cmid}", "PATCH", {
+        "items": [], "calories": 250, "protein": 10, "carbs": 30,
+        "fat": 5, "fiber": 3})
+    st, cg = req(f"/api/meals/{cmid}")
+    check("clearing components removes rows", cg.get("items") == [], str(cg.get("items")))
+    check("clearing components keeps flat totals",
+          cg.get("calories") == 250 and cg.get("protein") == 10,
+          f"{cg.get('calories')} {cg.get('protein')}")
+    req(f"/api/meals/{cmid}", "DELETE")
+
 # 14. date/time editing
 st, u = req(f"/api/meals/{comp_mid}", "PATCH", {"date": "2026-01-15", "time": "07:30"})
 check("date edit accepted", st == 200, str(u)[:80])
+check("date edit response summarizes the new date",
+      u.get("date") == "2026-01-15", str(u)[:120])
 import datetime as _dt
 moved = db_get_meal = None
 # verify via history that the meal now sits on 2026-01-15
@@ -770,6 +818,19 @@ dates = [w["date"] for w in hist.get("weights", [])]
 check("past-dated weigh-in persisted", STALE in dates, f"{STALE} not in {len(dates)} rows")
 gap_days = (_dt5.date.fromisoformat(dates[-1]) - _dt5.date.fromisoformat(dates[0])).days
 check("history spans enough to compute staleness", gap_days >= 400, str(gap_days))
+st, _ = req("/api/weight", "POST", {"value": 99, "unit": "kg", "date": "2099-01-01"})
+st, sf = req("/api/state")
+check("future weight excluded from today's trend",
+      (sf.get("last_weight") or {}).get("date") != "2099-01-01",
+      str(sf.get("last_weight")))
+st, hf = req("/api/history?days=3660")
+check("future weight excluded from history",
+      all(w.get("date") != "2099-01-01" for w in hf.get("weights", [])),
+      str([w.get("date") for w in hf.get("weights", [])][-3:]))
+st, sf2 = req("/api/settings")
+check("future weight excluded from settings trend",
+      (sf2.get("target_detail") or {}).get("current_kg") != 99,
+      str((sf2.get("target_detail") or {}).get("current_kg")))
 
 
 
@@ -790,6 +851,16 @@ if fmid:
     check("meal fiber is the item sum", one.get("fiber") == 9.0, str(one.get("fiber")))
     check("fiber never exceeds carbs", one["fiber"] <= one["carbs"],
           f"fiber={one['fiber']} carbs={one['carbs']}")
+    st, fc = req("/api/meals", "POST", {
+        "description": "fiber clamp probe", "date": one["date"],
+        "items": [{"name": "probe", "carbs": 2, "fiber": 9, "calories": 10}]})
+    fcid = (fc or {}).get("id")
+    if fcid:
+        st, fco = req(f"/api/meals/{fcid}")
+        check("item fiber is clamped to carbs",
+              (fco.get("items") or [{}])[0].get("fiber") == 2.0,
+              str(fco.get("items")))
+        req(f"/api/meals/{fcid}", "DELETE")
     st, sd = req("/api/state?date=" + one["date"])
     check("state consumed includes fiber",
           abs((sd.get("consumed") or {}).get("fiber", 0) - 9.0) < 0.01,
@@ -1155,6 +1226,9 @@ _meal = {"description": "csrf probe", "calories": 100}
 st, _ = req("/api/meals", "POST", raw_body=json.dumps(_meal).encode(),
             headers={"Content-Type": "text/plain"})
 check("JSON route refuses text/plain bodies (no-preflight CSRF)", st == 400, str(st))
+st, _ = req("/api/meals", "POST", raw_body=b"[1]",
+            headers={"Content-Type": "application/json"})
+check("non-object JSON body refused", st == 400, str(st))
 st, _ = req("/api/meals", "POST", _meal, headers={"Sec-Fetch-Site": "cross-site"})
 check("cross-site Sec-Fetch-Site refused", st == 403, str(st))
 st, _ = req("/api/meals", "POST", _meal, headers={"Sec-Fetch-Site": "same-site"})
@@ -1200,6 +1274,8 @@ check("PATCH with a bad number is refused without a partial write",
       st == 400 and st2 == 200 and kept and kept[0].get("calories") == 10, f"{st} {st2}")
 st, _ = req(f"/api/meals/{vid}", "PATCH", {"kind": "<svg onload=alert(1)>"})
 check("PATCH kind outside the whitelist refused", st == 400, str(st))
+st, _ = req("/api/weight", "POST", {"value": 160, "unit": "pounds"})
+check("unknown weight unit refused", st == 400, str(st))
 st, _ = req("/api/weight", "POST", {"value": 80, "unit": "kg", "date": "zzzz"})
 st2, _ = req("/api/state")
 check("weight with a junk date refused and state still loads", st == 400 and st2 == 200,

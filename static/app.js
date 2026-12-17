@@ -116,11 +116,12 @@ function clientTz() {
 
 let loginRedirectStarted = false;
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, timeoutMs) {
   // The server only accepts JSON bodies labelled as JSON (CSRF hardening).
   const json = typeof opts.body === 'string' ? { 'Content-Type': 'application/json' } : {};
   const res = await fetchWithTimeout('/api/' + path,
-    { ...opts, headers: { ...json, ...(opts.headers || {}), 'X-Client-TZ': clientTz() } });
+    { ...opts, headers: { ...json, ...(opts.headers || {}), 'X-Client-TZ': clientTz() } },
+    timeoutMs);
   let data = {};
   try { data = await res.json(); } catch (_) { /* empty body */ }
   if (res.status === 401 && data.login) {
@@ -173,7 +174,11 @@ const fmt = (n) => Math.round(Number(n) || 0).toLocaleString();
 $('tabs').addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-view]');
   if (!btn) return;
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('#tabs button').forEach(b => {
+    const on = b === btn;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   $('view-' + btn.dataset.view).classList.add('active');
   if (btn.dataset.view === 'trend') loadTrend();
@@ -239,6 +244,13 @@ $('day-title').addEventListener('click', () => {
   pick.focus();
   setTimeout(() => { pick.style.opacity = ''; pick.style.pointerEvents = ''; }, 400);
 });
+// The date input itself is an invisible overlay (not a tab stop); the title
+// is the visible keyboard path to the same native picker.
+$('day-title').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  e.preventDefault();
+  $('day-title').click();
+});
 $('day-pick').addEventListener('change', (e) => {
   const d = e.target.value;
   if (!d) return;
@@ -257,8 +269,11 @@ function renderMacroMode() {
   const host = $('macro-mode');
   if (!host) return;
   const mode = macroMode();
-  host.querySelectorAll('button[data-mode]').forEach(b =>
-    b.classList.toggle('on', b.dataset.mode === mode));
+  host.querySelectorAll('button[data-mode]').forEach(b => {
+    const on = b.dataset.mode === mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
 }
 
 $('macro-mode').addEventListener('click', (e) => {
@@ -295,7 +310,10 @@ function renderToday(s) {
   ];
   const fiberGot = c.fiber || 0, fiberWant = t.fiber || 0;
   $('macro-row').innerHTML = macros.map(([key, label, got, want, color]) => {
-    const shown = left ? Math.max(0, want - got) : got;
+    // Remaining mode must show an overage (as "N g over"), not clamp it to 0.
+    const diff = want - got;
+    const over = left && diff < 0;
+    const shown = left ? Math.abs(diff) : got;
     // Fiber rides along with carbs as a subset, so it is a quiet sub-line there
     // rather than a fourth bar implying another thing to hit.
     const sub = key === 'carbs'
@@ -304,7 +322,7 @@ function renderToday(s) {
     return `
     <div class="macro">
       <div class="macro-name">${label}</div>
-      <div class="macro-val">${fmt(shown)}<span>of ${fmt(want)}g</span></div>
+      <div class="macro-val">${fmt(shown)}<span>${over ? 'g over' : `of ${fmt(want)}g`}</span></div>
       <div class="bar"><i style="width:${Math.min(100, want ? got / want * 100 : 0)}%;background:${color}"></i></div>${sub}
     </div>`;
   }).join('');
@@ -323,15 +341,27 @@ function renderStatus(s) {
   if (tr.reliable && tr.slope_kg_per_week != null) {
     const rate = tr.slope_kg_per_week;
     bits.push(['ok', `Weight trend: <b>${U.rate(rate)}</b> · smoothed <b>${U.weight(tr.current_kg)}</b>`]);
-  } else if ((s.weights_count || 0) < 4) {
-    bits.push(['', `Log your weight daily — the target adapts after ~${4 - (s.weights_count || 0)} more weigh-ins.`]);
+  } else if (!tr.reliable) {
+    // Countdown from the real adaptive gates (8 weigh-ins, 14 days, 10 logged
+    // intake days), not the old "4 more weigh-ins" guess.
+    const adaptive = (s.target_detail || {}).adaptive || {};
+    const points = tr.points != null ? tr.points : (s.weights_count || 0);
+    const days = tr.days_covered != null ? tr.days_covered : 0;
+    const logged = adaptive.logged_days || 0;
+    const need = [];
+    if (points < 8) need.push(`${8 - points} more weigh-in${8 - points === 1 ? '' : 's'}`);
+    if (days < 14) need.push(`${14 - days} more day${14 - days === 1 ? '' : 's'} of weight data`);
+    if (logged < 10) need.push(`${10 - logged} more logged-intake day${10 - logged === 1 ? '' : 's'}`);
+    if (need.length) {
+      bits.push(['', `Target adapts after 8 weigh-ins over 14 days and 10 logged-intake days — still needs ${need.join(', ')}.`]);
+    } else {
+      bits.push(['', 'Target holding — needs 14 days / 8 weigh-ins of trend data.']);
+    }
   }
   if (s.needs_setup) bits.push(['warn', 'Tell us your height and goal in Settings to seed your calorie target.']);
   if (s.exercise) bits.push(['', `<b>+${fmt(s.exercise)}</b> kcal credited from activity today`]);
   if (s.settings && s.settings.calorie_target_locked) {
     bits.push(['', 'Manual target — automatic adjustments paused.']);
-  } else if (!tr.reliable && (s.weights_count || 0) >= 4) {
-    bits.push(['', 'Target holding — needs 14 days / 8 weigh-ins of trend data.']);
   }
 
   $('status-strip').innerHTML = bits.map(([cls, html]) =>
@@ -375,7 +405,7 @@ function mealRowHtml(m) {
           <span class="c-macros" aria-label="Protein ${fmt(c.protein)} grams, carbs ${fmt(c.carbs)} grams, fiber ${fmt(c.fiber)} grams, fat ${fmt(c.fat)} grams">${macro('P', 'Protein', c.protein)}${macro('C', 'Carbs', c.carbs)}${macro('Fib', 'Fiber', c.fiber)}${macro('F', 'Fat', c.fat)}</span></li>`
       ).join('')}</ul>` : '';
   return `<li class="meal ${comps.length ? 'has-comps' : ''}" data-id="${m.id}">
-      <div class="meal-row" data-toggle="${m.id}">
+      <div class="meal-row" data-toggle="${m.id}" tabindex="0"${viewDate ? '' : ' aria-expanded="false"'}>
         ${thumb}
         <div class="meal-info">
           <div class="meal-desc">${esc(m.description || 'Food')}</div>
@@ -508,7 +538,7 @@ $('meal-groups').addEventListener('click', async (e) => {
     openReview({
       estimate: {
         description: meal.description, calories: meal.calories,
-        protein: meal.protein, carbs: meal.carbs, fat: meal.fat,
+        protein: meal.protein, carbs: meal.carbs, fat: meal.fat, fiber: meal.fiber,
         items: meal.items || [], ts: meal.ts, date: meal.date,
       },
       provider: meal.provider, model: meal.model, editingId: id,
@@ -527,16 +557,33 @@ $('meal-groups').addEventListener('click', async (e) => {
 
 // Tap a meal row (not its action buttons): on today, expand/collapse the
 // breakdown; on a past day, open it for editing — that's how you fix an old log.
-$('meal-groups').addEventListener('click', async (e) => {
-  if (e.target.closest('[data-act]')) return;
-  const head = e.target.closest('.meal-row'); if (!head) return;
-  if (!viewDate) { head.parentElement.classList.toggle('open'); return; }
+async function activateMealRow(head) {
+  if (!viewDate) {
+    const open = head.parentElement.classList.toggle('open');
+    head.setAttribute('aria-expanded', open ? 'true' : 'false');
+    return;
+  }
   try {
     const m = await api(`meals/${head.dataset.toggle}`);
     openReview({ estimate: m, provider: m.provider, model: m.model,
       editingId: m.id, source: m.source,
       photoUrl: m.photo ? `/api/photo/${encodeURIComponent(m.photo)}` : null });
   } catch (err) { toast(err.message, true); }
+}
+
+$('meal-groups').addEventListener('click', async (e) => {
+  if (e.target.closest('[data-act]')) return;
+  const head = e.target.closest('.meal-row'); if (!head) return;
+  await activateMealRow(head);
+});
+
+// Keyboard users get the same expand/edit action as a tap.
+$('meal-groups').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  if (e.target.closest('button, a, input, select, textarea')) return;
+  const head = e.target.closest('.meal-row'); if (!head) return;
+  e.preventDefault();
+  activateMealRow(head);
 });
 
 // ------------------------------------------------------------ review sheet
@@ -742,16 +789,30 @@ function sumComps() {
 function refreshTotals() {
   const hasComps = compItems.length > 0;
   const t = sumComps();
-  $('r-total-shown').textContent = `${fmt(t.calories)} kcal · P${Math.round(t.protein)} `
-    + `C${Math.round(t.carbs)} F${Math.round(t.fat)}`
-    + (t.fiber ? ` · fiber ${Math.round(t.fiber)}` : '');
+  // With no components the manual total fields ARE the meal, so the summary
+  // must follow them (the save path reads the same fields).
+  const shown = hasComps ? t : {
+    calories: Number($('r-cal').value) || 0,
+    protein: Number($('r-pro').value) || 0,
+    carbs: Number($('r-car').value) || 0,
+    fat: Number($('r-fat').value) || 0,
+    fiber: Number($('r-fib') ? $('r-fib').value : 0) || 0,
+  };
+  $('r-total-shown').textContent = `${fmt(shown.calories)} kcal · P${Math.round(shown.protein)} `
+    + `C${Math.round(shown.carbs)} F${Math.round(shown.fat)}`
+    + (shown.fiber ? ` · fiber ${Math.round(shown.fiber)}` : '');
   // When components exist they are the source of truth; reflect them into the
-  // (collapsible) manual total fields so either view is consistent.
+  // (collapsible) total fields so either view is consistent. Those fields are
+  // read-only then, because editing them would silently be overwritten.
   if (hasComps) {
     $('r-cal').value = Math.round(t.calories); $('r-pro').value = Math.round(t.protein);
     $('r-car').value = Math.round(t.carbs); $('r-fat').value = Math.round(t.fat);
     if ($('r-fib')) $('r-fib').value = +(t.fiber || 0).toFixed(1);
   }
+  ['r-cal', 'r-pro', 'r-car', 'r-fat', 'r-fib'].forEach((id) => {
+    const el = $(id);
+    if (el) el.readOnly = hasComps;
+  });
   // Calorie/macro sanity check (derived, changes nothing). This app treats
   // fiber as a subset of carbs (see the "Fiber of carbs" field and the clamp
   // that keeps fiber <= carbs), so the macros on screen imply a calorie floor
@@ -786,7 +847,9 @@ function refreshTotals() {
     }
   }
   $('r-nocomp-hint').hidden = hasComps;
-  $('r-totals-wrap').style.display = hasComps ? 'block' : 'none';
+  // Manual totals are the only editable path when there is no breakdown, so
+  // the totals block must stay visible in both states.
+  $('r-totals-wrap').style.display = 'block';
 
   // Explain the asterisk on the g label: with no starting weight there is no
   // per-gram density to scale by. Evaluated last so it tracks the typed value.
@@ -800,6 +863,14 @@ function refreshTotals() {
   }
   syncDescGrams();
 }
+
+// Typing a manual total must update the summary (and the save path reads the
+// same inputs). Component totals are read-only, so these events only fire in
+// the no-component state.
+['r-cal', 'r-pro', 'r-car', 'r-fat', 'r-fib'].forEach((id) => {
+  const el = $(id);
+  if (el) el.addEventListener('input', refreshTotals);
+});
 
 // The description is a label, not a portion input, so typing "10g of nuts" there
 // cannot rescale macros on its own. Rather than silently ignoring it, offer a
@@ -873,7 +944,7 @@ function renderCompEditor() {
           title="${manual ? 'Macros are yours to edit; grams does not rescale them'
                           : 'Macros are calculated from grams — tap to edit them yourself'}">
           ${manual ? 'manual' : 'auto'}</button>
-        <button class="ir-del" title="Remove" data-del="${idx}">×</button>
+        <button class="ir-del" title="Remove" data-del="${idx}" aria-label="Remove component">×</button>
       </div>
       <label class="ir-desc ir-desc-specific">
         <span class="ir-lab">Specific description</span>
@@ -915,11 +986,17 @@ function calibrateEstimate(estimate, calibrated) {
       for (const k of ['calories', 'protein', 'carbs', 'fat', 'fiber']) {
         if (k in row) row[k] = scale(row[k]);
       }
+      if (row.fiber != null && row.carbs != null) {
+        row.fiber = Math.min(+row.fiber || 0, +row.carbs || 0);
+      }
       return row;
     });
   }
-  for (const k of ['calories', 'protein', 'carbs', 'fat']) {
+  for (const k of ['calories', 'protein', 'carbs', 'fat', 'fiber']) {
     if (k in out) out[k] = scale(out[k]);
+  }
+  if (out.fiber != null && out.carbs != null) {
+    out.fiber = Math.min(+out.fiber || 0, +out.carbs || 0);
   }
   return out;
 }
@@ -940,8 +1017,11 @@ function openReview({ estimate: estimateIn, provider, model, calibrated, preview
   // Stash the model's own pre-calibration payload (estimate responses only;
   // editing or re-logging a saved meal has none). saveReview sends it back.
   reviewRaw = (!editingId && raw && typeof raw === 'object') ? raw : null;
-  reviewProvider = (!editingId && provider) ? String(provider) : '';
-  reviewModel = (!editingId && model) ? String(model).slice(0, 60) : '';
+  // Keep the rescan's provenance on the review even when editing; PATCH never
+  // sends it (the server keeps the row's original), but the sheet should show
+  // which model produced the numbers on screen.
+  reviewProvider = provider ? String(provider) : '';
+  reviewModel = model ? String(model).slice(0, 60) : '';
   reviewConfidence = (!editingId && typeof e.confidence === 'number')
     ? e.confidence : null;
   $('review-sheet').dataset.editing = editingId || '';
@@ -974,6 +1054,7 @@ function openReview({ estimate: estimateIn, provider, model, calibrated, preview
   $('r-pro').value = Math.round(e.protein || 0);
   $('r-car').value = Math.round(e.carbs || 0);
   $('r-fat').value = Math.round(e.fat || 0);
+  $('r-fib').value = +(e.fiber || 0).toFixed(1);
 
   // Date/time default to now, the meal's stored time when editing, or the
   // target group's time when adding another food to it.
@@ -1051,6 +1132,9 @@ function openReview({ estimate: estimateIn, provider, model, calibrated, preview
   const scroll = $('review-scroll');
   if (scroll) scroll.scrollTop = 0;
   document.body.style.overflow = 'hidden';
+  // The sheet may already have been visible (rescan), so the observer will not
+  // fire; move focus in explicitly when it is outside the dialog.
+  syncSheetA11y();
 }
 
 // Component editor event delegation (lives on the container, survives re-render).
@@ -1088,6 +1172,8 @@ $('r-items').addEventListener('input', (ev) => {
   if (isManual(it)) {
     it[f] = val;
     if (f === 'carbs' && (+it.fiber || 0) > val) it.fiber = val;
+    // Keep the fiber input in step when lowering carbs clamps it.
+    if (f === 'carbs') syncRowFromItem(row, it);
     // A manual edit re-anchors density from what is on screen, so flipping back
     // to auto scales from the numbers the user just confirmed.
     if (+it.grams > 0) {
@@ -1132,6 +1218,7 @@ $('btn-rescan').addEventListener('click', async () => {
   const keep = { date: $('r-date').value, time: $('r-time').value,
                  editing: $('review-sheet').dataset.editing,
                  preview: $('review-img').src || null,
+                 source: $('review-sheet').dataset.source,
                  scope: reviewScope };
   loading(true, 'Re-scanning photo…');
   try {
@@ -1145,6 +1232,7 @@ $('btn-rescan').addEventListener('click', async () => {
       editingId: keep.editing || undefined,
       previewUrl: keep.preview,
       addTo: keep.scope,
+      source: keep.source || undefined,
     }));
     // openReview re-derives these; put back whatever the user had chosen.
     if (keep.date) $('r-date').value = keep.date;
@@ -1182,7 +1270,11 @@ $('btn-copy-meal').addEventListener('click', async () => {
 });
 
 $('btn-add-item').addEventListener('click', () => {
-  compItems.push({ name: '', grams: 0, calories: 0, protein: 0, carbs: 0, fat: 0 });
+  // A blank row has no density to scale from, so start it in manual mode:
+  // otherwise its macro inputs are read-only and entering grams computes
+  // nothing. (Rows from an estimate with no weight already do the same.)
+  compItems.push({ name: '', grams: 0, calories: 0, protein: 0, carbs: 0, fat: 0,
+                   fiber: 0, _manual: true });
   renderCompEditor();
   const rows = $('r-items').querySelectorAll('.item-row');
   if (rows.length) rows[rows.length - 1].querySelector('.ir-name').focus();
@@ -1244,6 +1336,89 @@ const SHEET_CLOSERS = {
   'health-guide-sheet': () => closeSheets(),
   'copy-group-sheet': () => closeSheets(),
 };
+
+// ------------------------------------------------------------ sheet dialogs
+// Every .sheet-backdrop is a modal dialog. Track the visible sheet so focus
+// can move in, Tab can be trapped, Escape can close, and the page behind can
+// be made inert. A MutationObserver catches every open/close path (buttons,
+// backdrop taps, grab drags, save handlers) without changing each one.
+let sheetOpener = null;
+
+function sheetFocusable(root) {
+  return [...root.querySelectorAll(
+    'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+    .filter(el => !el.disabled && !el.hidden && el.tabIndex !== -1
+      && el.getClientRects().length > 0);
+}
+
+function setPageInert(active) {
+  for (const el of document.body.children) {
+    el.inert = el !== active;
+  }
+}
+
+function clearPageInert() {
+  for (const el of document.body.children) el.inert = false;
+}
+
+function syncSheetA11y() {
+  const visible = [...document.querySelectorAll('.sheet-backdrop')]
+    .filter(el => !el.hidden);
+  const top = visible[visible.length - 1] || null;
+  if (top) {
+    if (!sheetOpener) {
+      const active = document.activeElement;
+      if (active && active !== document.body && !active.closest('.sheet-backdrop')) {
+        sheetOpener = active;
+      }
+    }
+    setPageInert(top);
+    document.body.style.overflow = 'hidden';
+    const panel = top.querySelector('.sheet');
+    if (panel && !panel.contains(document.activeElement)) {
+      const first = sheetFocusable(panel)[0];
+      if (first) first.focus();
+    }
+  } else {
+    clearPageInert();
+    document.body.style.overflow = '';
+    if (sheetOpener && document.contains(sheetOpener)
+        && !sheetOpener.disabled && sheetOpener.getClientRects().length) {
+      sheetOpener.focus();
+    }
+    sheetOpener = null;
+  }
+}
+
+const sheetObserver = new MutationObserver(syncSheetA11y);
+document.querySelectorAll('.sheet-backdrop').forEach((el) => {
+  sheetObserver.observe(el, { attributes: true, attributeFilter: ['hidden'] });
+});
+
+document.addEventListener('keydown', (e) => {
+  const visible = [...document.querySelectorAll('.sheet-backdrop')]
+    .filter(el => !el.hidden);
+  if (!visible.length) return;
+  const top = visible[visible.length - 1];
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    (SHEET_CLOSERS[top.id] || closeSheets)();
+    return;
+  }
+  if (e.key !== 'Tab') return;
+  const panel = top.querySelector('.sheet');
+  if (!panel) return;
+  const items = sheetFocusable(panel);
+  if (!items.length) { e.preventDefault(); return; }
+  const first = items[0], last = items[items.length - 1];
+  const inside = panel.contains(document.activeElement);
+  if (e.shiftKey && (!inside || document.activeElement === first)) {
+    e.preventDefault(); last.focus();
+  } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+    e.preventDefault(); first.focus();
+  }
+});
+
 let grabDrag = null;
 
 function resetSheetMotion(sheet) {
@@ -1337,6 +1512,9 @@ async function saveReview({ addAnother = false } = {}) {
       payload.carbs = Number($('r-car').value) || 0;
       payload.fat = Number($('r-fat').value) || 0;
       payload.fiber = Number($('r-fib') ? $('r-fib').value : 0) || 0;
+      // An explicit empty list tells the server to clear the old components;
+      // omitting `items` left the deleted rows in place.
+      if (editingId) payload.items = [];
     }
     // 0 kcal is fine for supplements; refuse only a completely empty entry.
     if (payload.calories < 0) { toast('Calories cannot be negative', true); return; }
@@ -1497,11 +1675,18 @@ $('quick-chips').addEventListener('click', (e) => {
   toast(scope ? `${f.name} — adding to ${scope.label}` : `${f.name} — check the portion`);
 });
 
+let stagedEpoch = 0;
+let stagedPendingBytes = 0;
+let stagedPendingCount = 0;
+
 function clearStaged() {
+  stagedEpoch++;
   for (const ph of stagedPhotos) {
     if (ph.url.startsWith('blob:') && URL.revokeObjectURL) URL.revokeObjectURL(ph.url);
   }
   stagedPhotos = [];
+  stagedPendingBytes = 0;
+  stagedPendingCount = 0;
 }
 
 function openAddSheet(scope = null) {
@@ -1544,23 +1729,68 @@ $('add-sheet').addEventListener('click', (e) => {
   backdropTapCloses(e, 'add-sheet', () => { clearStaged(); closeSheets(); });
 });
 
+const MAX_PHOTO_BYTES = 12 * 1024 * 1024;
+// The server caps the whole multipart request at 20 MB. Leave headroom for the
+// multipart boundaries and text field so a 4-photo selection cannot pass the
+// client check and then fail with a 413.
+const MAX_PHOTO_TOTAL_BYTES = 18 * 1024 * 1024;
+
+function stagedBytes() {
+  return stagedPhotos.reduce((a, ph) => a + ((ph.blob && ph.blob.size) || 0), 0);
+}
+
 function stageFile(file) {
-  if (!file) return;
-  if (file.size > 12 * 1024 * 1024) { toast('Image too large (max 12MB)', true); return; }
-  if (stagedPhotos.length >= 4) { toast('Up to 4 photos per food', true); return; }
-  const reader = new FileReader();
-  reader.onload = () => {
-    stagedPhotos.push({ blob: file, url: reader.result });
-    renderTray();
-  };
-  reader.readAsDataURL(file);
+  return new Promise((resolve) => {
+    if (!file) { resolve(false); return; }
+    if (file.size > MAX_PHOTO_BYTES) {
+      toast('Image too large (max 12MB)', true); resolve(false); return;
+    }
+    if (stagedPhotos.length + stagedPendingCount >= 4) {
+      toast('Up to 4 photos per food', true); resolve(false); return;
+    }
+    if (stagedBytes() + stagedPendingBytes + file.size > MAX_PHOTO_TOTAL_BYTES) {
+      toast('Those photos are too large together (max 18MB total) — remove one or use a smaller image', true);
+      resolve(false); return;
+    }
+    const epoch = stagedEpoch;
+    stagedPendingBytes += file.size;
+    stagedPendingCount++;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (epoch !== stagedEpoch) { resolve(false); return; }
+      stagedPendingBytes -= file.size;
+      stagedPendingCount--;
+      stagedPhotos.push({ blob: file, url: reader.result });
+      renderTray();
+      resolve(true);
+    };
+    reader.onerror = () => {
+      if (epoch === stagedEpoch) {
+        stagedPendingBytes -= file.size;
+        stagedPendingCount--;
+      }
+      resolve(false);
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 $('btn-take-photo').addEventListener('click', () => $('file-input-cam').click());
 $('btn-pick-photo').addEventListener('click', () => $('file-input').click());
-$('file-input').addEventListener('change', (e) => {
-  [...(e.target.files || [])].forEach(stageFile);
+$('btn-recrop').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', async (e) => {
+  const files = [...(e.target.files || [])];
   e.target.value = '';
+  if (!$('review-sheet').hidden) {
+    // "Choose different photo" in the review sheet: replace the photo under
+    // review and re-estimate it, keeping the same add target.
+    if (!files.length) return;
+    clearStaged();
+    stagedForSave = [];
+    if (await stageFile(files[0])) runEstimate();
+    return;
+  }
+  files.forEach(stageFile);
 });
 $('file-input-cam').addEventListener('change', (e) => {
   stageFile(e.target.files && e.target.files[0]);
@@ -1573,7 +1803,7 @@ $('photo-tray').addEventListener('click', (e) => {
   renderTray();
 });
 
-$('btn-estimate-meal').addEventListener('click', async () => {
+async function runEstimate() {
   const text = $('a-text').value.trim();
   if (!stagedPhotos.length && !text) {
     toast('Add a photo or describe what you ate', true); return;
@@ -1585,10 +1815,9 @@ $('btn-estimate-meal').addEventListener('click', async () => {
       form.append('photos', ph.blob, (ph.blob && ph.blob.name) || 'meal.jpg');
     }
     if (text) form.append('text', text);
-    const res = await fetchWithTimeout('/api/estimate-meal',
-      { method: 'POST', body: form, headers: { 'X-Client-TZ': clientTz() } }, 75000);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Estimate failed');
+    // Route through api() so a 401 still starts the login redirect, with the
+    // longer timeout the model needs.
+    const data = await api('estimate-meal', { method: 'POST', body: form }, 75000);
     $('add-sheet').hidden = true;
     stagedForSave = data.temp_photos || [];
     openReview(Object.assign({}, data, {
@@ -1600,13 +1829,15 @@ $('btn-estimate-meal').addEventListener('click', async () => {
   } finally {
     loading(false);
   }
-});
+}
+
+$('btn-estimate-meal').addEventListener('click', runEstimate);
 
 // Exact macros read off a label by the user \u2014 skips the model entirely,
 // which is the most accurate path available.
 $('btn-enter-values').addEventListener('click', () => {
   $('add-sheet').hidden = true;
-  ['m-desc', 'm-cal', 'm-pro', 'm-car', 'm-fat'].forEach(id => { $(id).value = ''; });
+  ['m-desc', 'm-cal', 'm-pro', 'm-car', 'm-fat', 'm-fib'].forEach(id => { $(id).value = ''; });
   if ($('manual-title')) {
     $('manual-title').textContent = addTarget ? `Add food to ${addTarget.label}` : 'Log manually';
   }
@@ -1875,31 +2106,79 @@ function renderTargetField() {
   const s = state?.settings || {};
   const td = state?.target_detail || {};
   const manual = !!s.calorie_target_locked;
+  // Fixed mode (adaptation off, not pinned) is its own state: the active
+  // target is td.target, not the adaptive proposal in td.auto_target.
+  const fixed = !manual && s.auto_adapt === false;
   const autoTarget = td.auto_target != null ? td.auto_target
     : (td.target != null ? td.target : (state?.targets || {}).calories);
+  const activeTarget = td.target != null ? td.target : autoTarget;
   const autoLines = (td.auto_lines || td.lines || []).join('\n');
   const input = $('s-target');
   if (!input) return;
   input.value = manual ? (s.calorie_target ?? '') : '';
-  input.placeholder = manual ? '' : (autoTarget != null ? fmt(autoTarget) : 'auto');
+  input.placeholder = manual ? ''
+    : (fixed ? (activeTarget != null ? fmt(activeTarget) : 'auto')
+             : (autoTarget != null ? fmt(autoTarget) : 'auto'));
   input.classList.toggle('ghost', !manual);
-  input.title = manual ? (td.lines || []).join('\n') : autoLines;
+  input.title = manual || fixed ? (td.lines || []).join('\n') : autoLines;
   if ($('s-target-label')) $('s-target-label').title = input.title;
-  $('btn-unlock').textContent = manual ? 'manual' : 'auto';
+  $('btn-unlock').textContent = manual ? 'manual' : fixed ? 'fixed' : 'auto';
   $('btn-unlock').title = manual
     ? 'Switch back to the automatic target'
+    : fixed ? 'Pin this fixed target as manual'
     : 'Pin the automatic target as manual';
   $('s-autoadapt').checked = !manual && s.auto_adapt !== false;
   $('s-autoadapt').disabled = manual;
-  const hint = (manual ? td.hint : (td.auto_hint || td.hint)) || '';
+  const hint = (manual || fixed ? td.hint : (td.auto_hint || td.hint)) || '';
   $('s-target-hint').textContent = hint;
   $('s-target-hint').hidden = !hint;
-  setTargetCalc(manual ? td.lines : (td.auto_lines || td.lines));
+  setTargetCalc(manual || fixed ? td.lines : (td.auto_lines || td.lines));
 }
 
-function renderSettings() {
+// In-place settings actions (unit switch, provider save/reorder, target
+// auto/manual) must not throw away edits the user has not saved yet. Snapshot
+// the editable controls and put them back after a re-render.
+const SETTINGS_FORM_FIELDS = [
+  's-units', 's-timefmt', 's-gap', 's-sex', 's-age', 's-height-cm',
+  's-height-ft', 's-height-in', 's-activity', 's-rate', 's-protein',
+  's-fatpct', 's-target', 's-autoadapt', 's-calibrate', 's-jev',
+  's-photo-retention',
+];
+
+function snapshotSettingsForm() {
+  const snap = {};
+  for (const id of SETTINGS_FORM_FIELDS) {
+    const el = $(id);
+    if (!el) continue;
+    snap[id] = el.type === 'checkbox' ? el.checked : el.value;
+  }
+  return snap;
+}
+
+function restoreSettingsForm(snap, skip = []) {
+  for (const [id, value] of Object.entries(snap)) {
+    if (skip.includes(id)) continue;
+    const el = $(id);
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = value; else el.value = value;
+  }
+  // A typed target is local UI state (manual until Save); re-run the input
+  // handler so the button, hint and autoadapt checkbox match the restored value.
+  const target = $('s-target');
+  if (target && !skip.includes('s-target') && target.value.trim() !== '') {
+    target.dispatchEvent(new Event('input'));
+  }
+}
+
+function renderSettings(opts = {}) {
+  const snap = opts.preserve ? snapshotSettingsForm() : null;
   const s = state.settings || {};
-  const imp = U.imperial;
+  // When preserving, the unit dropdown is the user's unsaved choice; the
+  // refreshed state may still carry the old server value. Derive the display
+  // unit from the snapshot so labels/steps/hidden fields match the restored
+  // inputs (and keep state in step for the rest of the render).
+  const imp = snap && snap['s-units'] ? snap['s-units'] === 'imperial' : U.imperial;
+  if (snap && snap['s-units']) state.settings.units = imp ? 'imperial' : 'metric';
   $('s-units').value = imp ? 'imperial' : 'metric';
   if ($('s-timefmt')) $('s-timefmt').value = s.time_format === '24h' ? '24h' : '12h';
   if ($('s-gap')) $('s-gap').value = s.meal_gap_minutes ?? 30;
@@ -1985,6 +2264,7 @@ function renderSettings() {
 
   renderProviders();
   renderHealthToken();
+  if (snap) restoreSettingsForm(snap, opts.skip || []);
 }
 
 function renderHealthToken() {
@@ -2253,7 +2533,7 @@ async function putProviders(list, msg) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ providers: clean }) });
   await refresh();
-  if ($('view-settings').classList.contains('active')) renderSettings();
+  if ($('view-settings').classList.contains('active')) renderSettings({ preserve: true });
   if (msg) toast(msg);
 }
 
@@ -2396,7 +2676,9 @@ $('btn-load-models')?.addEventListener('click', async () => {
   const kind = $('prov-kind').value;
   const base = $('prov-base').value.trim();
   const key = $('prov-key').value.trim();
-  const old = btn.textContent;
+  // Keep the icon markup: textContent would drop the <svg> and only restore
+  // the words when the request finishes.
+  const old = btn.innerHTML;
   btn.disabled = true;
   btn.textContent = 'Loading…';
   try {
@@ -2420,7 +2702,7 @@ $('btn-load-models')?.addEventListener('click', async () => {
     toast(err.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = old;
+    btn.innerHTML = old;
   }
 });
 
@@ -2549,11 +2831,46 @@ $('btn-save').addEventListener('click', async () => {
   } catch (err) { toast(err.message, true); }
 });
 
-// Switching the units dropdown re-renders the form live (before saving) so the
-// user sees ft/in vs cm and lb vs kg without a round-trip.
+// Switching units converts the fields already on screen (not the saved ones)
+// so unsaved edits survive. Do not re-render the whole form: that used to
+// reset age and every other unsaved input to its stored value.
 $('s-units').addEventListener('change', () => {
-  state.settings.units = $('s-units').value;
-  renderSettings();
+  const imp = $('s-units').value === 'imperial';
+  const wasImp = U.imperial;
+  if (imp === wasImp) return;
+  let cm;
+  if (wasImp) cm = U.heightToCm($('s-height-ft').value, $('s-height-in').value);
+  else cm = Number($('s-height-cm').value) || 0;
+  state.settings.units = imp ? 'imperial' : 'metric';
+
+  if (imp) {
+    const totalIn = Math.round(cm / CM_PER_IN);
+    $('s-height-ft').value = Math.floor(totalIn / 12);
+    $('s-height-in').value = totalIn % 12;
+  } else {
+    $('s-height-cm').value = Math.round(cm);
+  }
+  $('height-metric-field').hidden = imp;
+  $('height-imperial-field').hidden = !imp;
+
+  const rateShown = Number($('s-rate').value);
+  const rateKg = wasImp ? U.lbToKg(rateShown) : rateShown;
+  $('s-rate').value = imp ? +(U.kgToLb(rateKg)).toFixed(1) : +rateKg.toFixed(2);
+  $('s-rate-label').firstChild.textContent = imp ? 'Weekly change (lb)' : 'Weekly change (kg)';
+  $('s-rate').step = imp ? '0.2' : '0.05';
+  $('s-rate').min = imp ? '-3.3' : '-1.5';
+  $('s-rate').max = imp ? '2.2' : '1';
+
+  const proteinShown = Number($('s-protein').value);
+  const proteinKg = wasImp ? proteinShown * LB_PER_KG : proteinShown;
+  $('s-protein').value = imp ? +(proteinKg / LB_PER_KG).toFixed(2) : +proteinKg.toFixed(2);
+  $('s-protein').step = imp ? '0.02' : '0.1';
+  $('s-protein').min = imp ? '0.36' : '0.8';
+  $('s-protein').max = imp ? '1.36' : '3';
+  if ($('s-protein-label')) {
+    $('s-protein-label').textContent = imp ? 'Protein (g per lb)' : 'Protein (g per kg)';
+  }
+  syncWeightDock();
 });
 
 // Typing in the calorie target switches the field to manual; clearing it
@@ -2562,14 +2879,20 @@ $('s-target').addEventListener('input', () => {
   const input = $('s-target');
   const typed = input.value.trim() !== '';
   const td = state?.target_detail || {};
+  const fixed = !typed && state?.settings?.auto_adapt === false
+    && !state?.settings?.calorie_target_locked;
   const autoTarget = td.auto_target != null ? td.auto_target
     : (td.target != null ? td.target : (state?.targets || {}).calories);
+  const activeTarget = td.target != null ? td.target : autoTarget;
   const autoLines = (td.auto_lines || td.lines || []).join('\n');
-  input.placeholder = typed ? '' : (autoTarget != null ? fmt(autoTarget) : 'auto');
+  input.placeholder = typed ? ''
+    : (fixed ? (activeTarget != null ? fmt(activeTarget) : 'auto')
+             : (autoTarget != null ? fmt(autoTarget) : 'auto'));
   input.classList.toggle('ghost', !typed);
-  $('btn-unlock').textContent = typed ? 'manual' : 'auto';
+  $('btn-unlock').textContent = typed ? 'manual' : fixed ? 'fixed' : 'auto';
   $('btn-unlock').title = typed
     ? 'Switch back to the automatic target'
+    : fixed ? 'Pin this fixed target as manual'
     : 'Pin the automatic target as manual';
   $('s-autoadapt').disabled = typed;
   if (typed) {
@@ -2579,12 +2902,13 @@ $('s-target').addEventListener('input', () => {
     $('s-target-hint').hidden = false;
     setTargetCalc([]);
   } else {
-    $('s-autoadapt').checked = true;
-    $('s-target-hint').textContent = td.auto_hint || td.hint || '';
-    $('s-target-hint').hidden = !(td.auto_hint || td.hint);
-    input.title = autoLines;
-    if ($('s-target-label')) $('s-target-label').title = autoLines;
-    setTargetCalc(td.auto_lines || td.lines);
+    $('s-autoadapt').checked = !fixed;
+    const hint = fixed ? td.hint : (td.auto_hint || td.hint);
+    $('s-target-hint').textContent = hint || '';
+    $('s-target-hint').hidden = !hint;
+    input.title = fixed ? (td.lines || []).join('\n') : autoLines;
+    if ($('s-target-label')) $('s-target-label').title = input.title;
+    setTargetCalc(fixed ? td.lines : (td.auto_lines || td.lines));
   }
 });
 
@@ -2617,7 +2941,9 @@ $('btn-unlock').addEventListener('click', async () => {
       toast('Target set to manual');
     }
     await refresh();
-    if ($('view-settings').classList.contains('active')) renderSettings();
+    if ($('view-settings').classList.contains('active')) {
+      renderSettings({ preserve: true, skip: ['s-target', 's-autoadapt'] });
+    }
   } catch (err) { toast(err.message, true); }
 });
 
@@ -2638,14 +2964,20 @@ $('btn-test').addEventListener('click', async () => {
 });
 
 // -------------------------------------------------------------------- refresh
+let refreshSeq = 0;
 async function refresh() {
+  const seq = ++refreshSeq;
   try {
-    state = await api('state' + (viewDate ? '?date=' + encodeURIComponent(viewDate) : ''));
+    const next = await api('state' + (viewDate ? '?date=' + encodeURIComponent(viewDate) : ''));
+    // A slower earlier request must not overwrite the state a newer one just
+    // rendered (e.g. rapid day navigation or save-then-refresh).
+    if (seq !== refreshSeq) return;
+    state = next;
     renderToday(state);
     syncWeightDock();
-    if ($('view-settings').classList.contains('active')) renderSettings();
+    if ($('view-settings').classList.contains('active')) renderSettings({ preserve: true });
   } catch (err) {
-    toast(err.message, true);
+    if (seq === refreshSeq) toast(err.message, true);
   }
 }
 

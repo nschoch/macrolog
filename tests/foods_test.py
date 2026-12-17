@@ -159,6 +159,13 @@ check("whole milk alone keys as food (accepted coarse bucket)",
       and foods.food_key("Chobani whole milk greek yogurt") == "greek yogurt",
       f"{foods.canonicalize('Whole milk')} "
       f"{foods.food_key('Whole milk')}")
+check("fraction plus unit is removed together",
+      foods.canonicalize("1/2 cup oatmeal")[0] == "Oats",
+      str(foods.canonicalize("1/2 cup oatmeal")))
+check("hyphenated brand phrase drops before punctuation normalization",
+      foods.food_key("Jell-O") == "food"
+      and foods.canonicalize("Jell-O")[0] == "Jell-O",
+      f"{foods.canonicalize('Jell-O')} {foods.food_key('Jell-O')}")
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

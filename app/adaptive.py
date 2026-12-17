@@ -37,6 +37,7 @@ MIN_TREND_DAYS = 14          # at least two weeks of trend data
 MIN_LOGGED_DAYS = 10         # intake coverage before trusting maintenance
 MIN_INTAKE_COVERAGE = 0.70    # at least 70% of days in the window
 MIN_INTAKE_BMR_FRACTION = 0.80  # below this, intake logging is likely incomplete
+MAX_WEIGHT_AGE_DAYS = 7      # a stale weigh-in must not drive today's target
 # The estimate review sheet shows one rounded value per item, and the save path
 # re-sums those items into the meal total (meal.total == SUM(items) is a
 # stored invariant). Calibrating each item with round(macro * mult, 1) can then
@@ -66,13 +67,13 @@ FOOD_GROUPS = [
                  "garlic", "fruit", "apple", "banana", "orange", "berry",
                  "mango", "pineapple", "watermelon", "grape", "kiwi", "pear",
                  "peach", "plum", "eggplant", "mushroom", "celery", "beet",
-                 "artichoke", "corn", "pea", "strawberr", "blueberr",
+                 "artichoke", "corn", "pea", "peas", "strawberr", "blueberr",
                  "raspberr", "brussels")),
     ("fried_fast", ("fry", "fries", "burger", "pizza", "chicken nugget",
                     "taco", "burrito", "doner", "kebab", "corn dog", "onion ring")),
     ("sauces_dressed", ("dressing", "sauce", "gravy", "ketchup", "mayo",
                         "aioli", "curry", "stew", "marinara", "alfredo", "ranch")),
-    ("oily_plant", ("avocado", "olive", "nut butter", "peanut butter", "almond",
+    ("oily_plant", ("avocado", "olive", "nut butter", "peanut butter", "peanut", "almond",
                     "cashew", "walnut", "pecan", "coconut", "salmon", "tuna",
                     "mackerel", "sardine", "herring", "chia", "flax")),
     ("sweets", ("cake", "cookie", "ice cream", "chocolate", "candy", "donut",
@@ -113,7 +114,7 @@ _HEAD_KEYS = frozenset({
 _PREFIX_KEYS = frozenset({
     # Stems that must keep matching their inflections:
     "strawberr", "blueberr", "raspberr", "brussels", "oat", "egg", "grape",
-    "bean", "pea", "beet", "berry",
+    "bean", "beet", "berry",
     # Short keys that are common word fragments: leading-boundary matching is
     # what keeps "kale chips" out of alcohol ("ale"), "bar" out of beer
     # ("ipa"), and "legal" out of liquor ("gin").
@@ -211,16 +212,22 @@ def weight_trend(rows) -> dict:
             continue
     if not parsed:
         return {"slope_kg_per_week": None, "current_kg": None, "points": 0,
-                "days_covered": 0, "reliable": False}
+                "days_covered": 0, "reliable": False, "latest_day": None,
+                "window_start": None, "window_end": None, "window_days": 0}
     parsed.sort(key=lambda x: x[0])
 
     latest_day = max(d for d, _ in parsed)
     cutoff = latest_day - timedelta(days=TREND_WINDOW_DAYS)
-    window = [(d, v) for d, v in parsed if d >= cutoff]
+    # The cutoff is exclusive so a full window is exactly TREND_WINDOW_DAYS
+    # calendar days, matching the intake query below.
+    window = [(d, v) for d, v in parsed if d > cutoff]
     if len(window) < 2:
         window = parsed[-min(len(parsed), 6):]
 
     base = min(d for d, _ in window)
+    window_start = min(d for d, _ in window)
+    window_end = max(d for d, _ in window)
+    window_days = (window_end - window_start).days + 1
     pts = [((d - base).days, v) for d, v in window]
     slope_per_day = theil_sen_slope(pts)
 
@@ -241,6 +248,10 @@ def weight_trend(rows) -> dict:
         "points": len(window),
         "days_covered": days,
         "reliable": len(window) >= MIN_TREND_POINTS and days >= MIN_TREND_DAYS,
+        "latest_day": window_end.isoformat(),
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
+        "window_days": window_days,
     }
 
 
@@ -273,8 +284,21 @@ def macronutrient_targets(calorie_target: float, settings: dict) -> dict:
 
     remaining = calorie_target - (protein_g * 4 + fat_g * 9)
     if remaining < 0:
-        # Protein alone nearly fills the budget; give fat a floor and zero carbs.
-        fat_g = round(max(30.0, (calorie_target - protein_g * 4) * fat_pct / 9.0))
+        # Protein alone nearly fills the budget. Keep the fat floor only when
+        # it actually fits; otherwise scale protein and fat down together so
+        # the returned macros never promise more calories than the target.
+        room_for_fat = max(0.0, calorie_target - protein_g * 4)
+        max_fat = room_for_fat / 9.0
+        if max_fat >= 30.0:
+            fat_g = round(min(max(30.0, room_for_fat * fat_pct / 9.0), max_fat))
+        else:
+            total = protein_g * 4 + fat_g * 9
+            scale = calorie_target / total if total else 0.0
+            protein_g = round(protein_g * scale)
+            fat_g = round(fat_g * scale)
+        # Rounding can leave a few kcal over; trim protein to fit exactly.
+        protein_g = max(0, min(protein_g,
+                               int((calorie_target - fat_g * 9) // 4)))
         remaining = max(0.0, calorie_target - protein_g * 4 - fat_g * 9)
     carbs_g = round(remaining / 4.0)
 
@@ -316,6 +340,18 @@ def adapt_targets(db, settings: dict, today=None, owner: str = "default",
                       target=settings.get("calorie_target") or formula_target)
         return result
 
+    window_end = trend.get("window_end")
+    if window_end:
+        try:
+            weight_age = (today - date.fromisoformat(str(window_end)[:10])).days
+        except ValueError:
+            weight_age = None
+        if weight_age is not None and weight_age > MAX_WEIGHT_AGE_DAYS:
+            result.update(
+                reason=f"latest weigh-in is {weight_age} days old; log a new weight",
+                target=settings.get("calorie_target") or formula_target)
+            return result
+
     start_date = settings.get("start_date")
     elapsed = None
     if start_date:
@@ -327,14 +363,18 @@ def adapt_targets(db, settings: dict, today=None, owner: str = "default",
         result["reason"] = f"need {MIN_TREND_DAYS} days of data (have {max(0, elapsed)})"
         return result
 
-    # Average logged intake over the same window the weight slope uses, so the
+    # Average logged intake over the exact window the weight slope uses, so the
     # two numbers describe the identical period. COUNT(DISTINCT date) guards
     # against one heavily-logged day outweighing sparse days.
-    avg = db.one(
-        "SELECT AVG(day_total) a, COUNT(*) d FROM ("
-        "  SELECT date, SUM(calories) day_total FROM meals"
-        "  WHERE date > ? AND date <= ? AND owner=? GROUP BY date)",
-        ((today - timedelta(days=TREND_WINDOW_DAYS)).isoformat(), today.isoformat(), owner))
+    window_start = trend.get("window_start")
+    if window_start and window_end:
+        avg = db.one(
+            "SELECT AVG(day_total) a, COUNT(*) d FROM ("
+            "  SELECT date, SUM(calories) day_total FROM meals"
+            "  WHERE date >= ? AND date <= ? AND owner=? GROUP BY date)",
+            (window_start, window_end, owner))
+    else:
+        avg = None
     logged_avg = avg["a"] if avg else None
     logged_days = int(avg["d"]) if avg else 0
     result.update(logged_avg=round(logged_avg) if logged_avg else None,
@@ -348,13 +388,12 @@ def adapt_targets(db, settings: dict, today=None, owner: str = "default",
         result["reason"] = f"need {MIN_LOGGED_DAYS} logged-intake days (have {logged_days})"
         return result
 
-    span = max(MIN_TREND_DAYS, min(TREND_WINDOW_DAYS,
-                                  elapsed if elapsed is not None
-                                  else max(MIN_TREND_DAYS, trend["days_covered"])))
-    coverage = logged_days / float(span)
+    window_days = int(trend.get("window_days") or 0)
+    coverage = logged_days / float(window_days) if window_days else 0.0
+    coverage = min(1.0, max(0.0, coverage))
     result["intake_coverage"] = round(coverage, 2)
     if coverage < MIN_INTAKE_COVERAGE:
-        result["reason"] = f"intake logged on {logged_days} of {span} days"
+        result["reason"] = f"intake logged on {logged_days} of {window_days} days"
         return result
     if logged_avg < bmr * MIN_INTAKE_BMR_FRACTION:
         result["reason"] = (f"logged intake looks incomplete "
@@ -615,6 +654,11 @@ def _scale_items(items, mult):
                 v = _scaled_fields(row[k], mult)
                 if v is not None:
                     row[k] = v
+        if row.get("fiber") is not None and row.get("carbs") is not None:
+            try:
+                row["fiber"] = min(float(row["fiber"]), float(row["carbs"]))
+            except (TypeError, ValueError):
+                pass
         out.append(row)
     return out
 
@@ -637,10 +681,18 @@ def apply_calibration(meal: dict, multipliers: dict):
     adjusted = dict(meal)
     if "items" in adjusted:
         adjusted["items"] = _scale_items(adjusted.get("items"), mult)
-    for field in ("calories", "protein", "carbs", "fat"):
+    for field in ("calories", "protein", "carbs", "fat", "fiber"):
         v = _scaled_fields(meal.get(field), mult)
         if v is not None:
             adjusted[field] = v
+    # Fiber is a subset of carbs. Scaling both by the same multiplier normally
+    # preserves that, but rounding can still make the two cross.
+    if adjusted.get("fiber") is not None and adjusted.get("carbs") is not None:
+        try:
+            adjusted["fiber"] = min(float(adjusted["fiber"]),
+                                    float(adjusted["carbs"]))
+        except (TypeError, ValueError):
+            pass
     adjusted["calibration"] = {"group": group, "mult": mult}
     adjusted["notes"] = (meal.get("notes", "") +
                          f" [calibrated {group} x{mult}]").strip()

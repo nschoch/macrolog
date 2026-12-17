@@ -185,11 +185,11 @@ git tag v1.1.0 && bash deploy/release.sh v1.1.0
 ```
 
 It builds `dist/macrolog-<tag>.tar.gz` with `git archive` (the `VERSION` file's
-git tag is stamped in), uploads it, swaps it into `/opt/macrolog`, copies a
-`BUILD.json` build manifest (version + UTC publish time + commit) into the
-deployment, and restarts `macrolog`. `data/`, `.env`, `.venv`, and `tls/` are
-never touched; if the service fails to start, the previous directory is kept
-for rollback.
+git tag is stamped in), uploads it, rsyncs the code into `/opt/macrolog` in
+place, copies a `BUILD.json` build manifest (version + UTC publish time +
+commit) into the deployment, and restarts `macrolog`. `data/`, `.env`, `.venv`,
+and `tls/` are never touched; if the service fails to start, the previous code
+is restored from a code-only backup.
 
 ### Putting it behind Caddy (recommended — needed for iPhone camera)
 
